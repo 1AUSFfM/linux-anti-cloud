@@ -9,8 +9,12 @@ device-by-share access matrix**. Generated from `cockpit-project/starter-kit`
 (commit `a206d5a`, 2026-08-13).
 
 Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live.
-**Shares** (`src/app.tsx`) is still the template's placeholder that displays the
-hostname; no matrix functionality exists in the front end yet. The generator
+**Shares** (`src/app.tsx`) is the read-only matrix view (B1): the device ×
+share grid, declared-vs-installed state and diff, all from one
+`smb-matrix-gen --json` call, re-checked when either file changes. No editing
+yet. The page finds the generator on the bridge's PATH, falling back to
+`~/.local/bin` (linked by `make devel-install`) — **unprivileged calls only**;
+a privileged apply must never resolve through that fallback. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
 archive, decommission and `--json` (the front end's read seam). Removal is **two intents**: uninstalling deletes
 nothing and only reports (`packaging/removal-report.sh`, spliced by the Makefile

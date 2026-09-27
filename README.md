@@ -101,7 +101,7 @@ the machine is doing.
 | Page | State |
 |---|---|
 | **Suspend policy** | **works** — reads `logind` live: what is blocking sleep, who is holding it, why |
-| Shares (the matrix grid) | not implemented — placeholder |
+| **Shares** (the matrix grid) | **read-only** — device × share access, and whether the installed `shares.conf` still matches the matrix, with the diff when not. Editing is next |
 | Status (services, clients, binding drift) | not implemented |
 | Snapshots | not implemented |
 

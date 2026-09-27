@@ -123,11 +123,18 @@ install: $(DIST_TEST) po/LINGUAS
 devel-install: $(DIST_TEST)
 	mkdir -p ~/.local/share/cockpit
 	ln -s `pwd`/dist ~/.local/share/cockpit/$(PACKAGE_NAME)
+	# the Shares page runs smb-matrix-gen; the bridge's PATH lacks the checkout,
+	# so the page appends ~/.local/bin -- after /usr/bin, so a package still wins
+	mkdir -p ~/.local/bin
+	ln -sfn `pwd`/cli/smb-matrix-gen ~/.local/bin/smb-matrix-gen
 
 # assumes that there was symlink set up using the above devel-install target,
 # and removes it
 devel-uninstall:
 	rm -f ~/.local/share/cockpit/$(PACKAGE_NAME)
+	# only our link: never a generator the user put there themselves
+	if [ "$$(readlink ~/.local/bin/smb-matrix-gen)" = "`pwd`/cli/smb-matrix-gen" ]; then \
+		rm -f ~/.local/bin/smb-matrix-gen; fi
 
 print-version:
 	@echo "$(VERSION)"
