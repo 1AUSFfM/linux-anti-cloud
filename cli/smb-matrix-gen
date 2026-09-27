@@ -16,6 +16,8 @@ privileged-command disclosure policy applies to tools, not just to humans).
   smb-matrix-gen --matrix FILE    which matrix to render (or $SMB_MATRIX)
   smb-matrix-gen --archive [DEST] tarball matrix + shares.conf + smb.conf, no root
   smb-matrix-gen --decommission   archive, then stop serving every share
+  smb-matrix-gen --json           one JSON blob: matrix, candidate, installed
+                                  delta, validation -- the front end's read seam
 
 Removing the tool and decommissioning the shares are two intents, never one.
 Uninstalling the package deletes nothing of the admin's and Samba keeps serving;
@@ -40,8 +42,10 @@ both be written naturally in TOML.
 """
 
 import argparse
+import difflib
 import hashlib
 import io
+import json
 import os
 import re
 import socket
@@ -116,15 +120,26 @@ HEADER = """# /etc/samba/shares.conf — GENERATED FILE, DO NOT HAND-EDIT.
 """
 
 
+class MatrixError(Exception):
+    """The matrix parsed but breaks a rule. A finding for --json, fatal otherwise."""
+
+
 def render(matrix: dict, matrix_path: Path) -> str:
+    try:
+        return _render(matrix, matrix_path)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise MatrixError(f"matrix is missing or mistypes a required field: {e!r}")
+
+
+def _render(matrix: dict, matrix_path: Path) -> str:
     out = [HEADER.format(matrix=matrix_path)]
 
     # [globals] first: these land in [global] because of where the include sits.
     for k, v in matrix.get("globals", {}).items():
         key = k.replace("_", " ")
         if key in RESERVED_GLOBAL:
-            sys.exit(f"error: [globals] may not set {key!r} -- it is part of "
-                     f"this server's posture in {SMBCONF}; change it there")
+            raise MatrixError(f"[globals] may not set {key!r} -- it is part of "
+                              f"this server's posture in {SMBCONF}; change it there")
         out.append(f"# from [globals] in the matrix\n   {key} = {fmt(v)}\n")
 
     for name, s in matrix.get("shares", {}).items():
@@ -133,7 +148,7 @@ def render(matrix: dict, matrix_path: Path) -> str:
         # valid users is the access control; order preserved, duplicates dropped
         valid = list(dict.fromkeys(rw + ro))
         if not valid:
-            sys.exit(f"error: share [{name}] grants access to nobody")
+            raise MatrixError(f"share [{name}] grants access to nobody")
         lines = [f"[{name}]", f"   path = {s['path']}"]
         lines.append(f"   force user = {s['force_user']}")
         lines.append(f"   hosts allow = {' '.join(s['hosts'])}")
@@ -149,18 +164,19 @@ def render(matrix: dict, matrix_path: Path) -> str:
         for k, v in s.get("extra", {}).items():
             key = k.replace("_", " ")
             if key in RESERVED_SHARE:
-                sys.exit(f"error: share [{name}] extra may not set {key!r} -- "
-                         f"the matrix owns it")
+                raise MatrixError(f"share [{name}] extra may not set {key!r} -- "
+                                  f"the matrix owns it")
             lines.append(f"   {key} = {fmt(v)}")
         out.append("\n".join(lines) + "\n")
     return "\n".join(out)
 
 
-def validate(candidate: Path) -> None:
+def testparm_check(candidate: Path) -> tuple[bool, str]:
     """testparm a full smb.conf that includes the candidate, not the fragment.
 
     A shares.conf on its own has no [global], so testparm on it alone proves
     nothing useful — it has to be checked in the context it will be included in.
+    A rejection is returned, not raised: for --json it is a finding.
     """
     conf = SMBCONF.read_text()
     patched, hits = [], 0
@@ -171,14 +187,21 @@ def validate(candidate: Path) -> None:
         else:
             patched.append(line)
     if hits != 1:
-        sys.exit(f"error: expected exactly one include of {TARGET} in {SMBCONF}, found {hits}")
+        return False, f"expected exactly one include of {TARGET} in {SMBCONF}, found {hits}"
     with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
         fh.write("\n".join(patched) + "\n")
         probe = Path(fh.name)
     r = subprocess.run(["testparm", "-s", str(probe)], capture_output=True, text=True)
     probe.unlink()
     if r.returncode != 0:
-        sys.exit(f"testparm rejected the candidate:\n{r.stderr}{r.stdout}")
+        return False, f"testparm rejected the candidate:\n{r.stderr}{r.stdout}"
+    return True, ""
+
+
+def validate(candidate: Path) -> None:
+    ok, message = testparm_check(candidate)
+    if not ok:
+        sys.exit(f"error: {message}")
     print(f"testparm: candidate OK ({SMBCONF} + {candidate})")
 
 
@@ -328,6 +351,98 @@ def decommission(dest_dir: Path, matrix_path: Path, assume_yes: bool) -> None:
           f"Undo with smb-matrix-gen --install")
 
 
+def samba_name(key: str) -> str:
+    return key.replace("_", " ")
+
+
+def declared(matrix: dict) -> dict:
+    """The matrix as the front end sees it: known fields only, Samba's key names.
+
+    A whitelist, not a copy: a key the matrix gains later is not emitted until
+    someone decides it may be -- the matrix holds no secrets and must not start,
+    but if one ever does, it does not reach a web page by default.
+    """
+    def lst(v):
+        return list(v) if isinstance(v, (list, tuple)) else v
+
+    shares = {}
+    for name, s in (matrix.get("shares") or {}).items():
+        s = s if isinstance(s, dict) else {}
+        shares[name] = {
+            "path": s.get("path"),
+            "force_user": s.get("force_user"),
+            "hosts": lst(s.get("hosts", [])),
+            "rw": lst(s.get("rw", [])),
+            "ro": lst(s.get("ro", [])),
+            "extra": {samba_name(k): v for k, v in (s.get("extra") or {}).items()},
+        }
+    return {
+        "globals": {samba_name(k): v for k, v in (matrix.get("globals") or {}).items()},
+        "shares": shares,
+    }
+
+
+def emit_json(matrix_path: Path) -> None:
+    """The read seam: declared intent + rendered output + installed delta.
+
+    Exit status carries failures of the TOOL only -- an unreadable matrix,
+    malformed TOML, no testparm. A matrix that breaks a rule, a testparm
+    rejection and drift are findings, and ride in the payload with exit 0.
+    No live runtime state (smbstatus, service state, bound addresses): those
+    have their own sources, and this must not become a status oracle.
+    """
+    try:
+        with matrix_path.open("rb") as fh:
+            matrix = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        sys.exit(f"error: cannot read matrix {matrix_path}: {e}")
+
+    validation = {"render_ok": True, "testparm_ok": None, "message": ""}
+    try:
+        text = render(matrix, matrix_path)
+    except MatrixError as e:
+        text = None
+        validation.update(render_ok=False, message=str(e))
+
+    candidate = None
+    if text is not None:
+        with tempfile.NamedTemporaryFile("w", suffix=".shares.conf", delete=False) as fh:
+            fh.write(text)
+            probe = Path(fh.name)
+        try:
+            try:
+                ok, message = testparm_check(probe)
+            except FileNotFoundError as e:
+                sys.exit(f"error: cannot validate: {e}")
+        finally:
+            probe.unlink(missing_ok=True)
+        validation.update(testparm_ok=ok, message=message)
+        candidate = {"text": text, "sha256": sha256(text.encode())}
+
+    installed = {"path": str(TARGET), "present": TARGET.is_file(),
+                 "sha256": None, "in_sync": False, "diff": None}
+    if installed["present"]:
+        current = TARGET.read_text()
+        installed["sha256"] = sha256(current.encode())
+        if text is not None:
+            installed["in_sync"] = current == text
+            if not installed["in_sync"]:
+                installed["diff"] = "".join(difflib.unified_diff(
+                    current.splitlines(keepends=True), text.splitlines(keepends=True),
+                    fromfile=str(TARGET), tofile="candidate"))
+
+    payload = {
+        "schema": 1,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "matrix": {"path": str(matrix_path), **declared(matrix)},
+        "candidate": candidate,
+        "installed": installed,
+        "validation": validation,
+    }
+    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--install", action="store_true", help="install and reload after validating")
@@ -344,7 +459,12 @@ def main() -> None:
                          "serving every share; run before removing the package")
     ap.add_argument("--yes", action="store_true",
                     help="skip --decommission's confirmation prompt")
+    ap.add_argument("--json", action="store_true",
+                    help="emit matrix, candidate, installed delta and validation "
+                         "as one JSON object; exits non-zero only if the tool broke")
     args = ap.parse_args()
+    if args.json and (args.install or args.diff or args.archive or args.decommission):
+        ap.error("--json does not combine with other actions")
     if (args.decommission or args.archive) and (args.install or args.diff):
         ap.error("--archive and --decommission do not combine with --install or --diff")
 
@@ -363,6 +483,9 @@ def main() -> None:
     if args.archive:
         archive(dest, matrix_path)
         return
+    if args.json:
+        emit_json(matrix_path)
+        return
 
     if not matrix_path.is_file():
         sys.exit(f"error: no matrix at {matrix_path}\n"
@@ -371,7 +494,10 @@ def main() -> None:
                  f"       An example matrix to start from: {example_matrix()}")
 
     with matrix_path.open("rb") as fh:
-        text = render(tomllib.load(fh), matrix_path)
+        try:
+            text = render(tomllib.load(fh), matrix_path)
+        except MatrixError as e:
+            sys.exit(f"error: {e}")
 
     with tempfile.NamedTemporaryFile("w", suffix=".shares.conf", delete=False) as fh:
         fh.write(text)

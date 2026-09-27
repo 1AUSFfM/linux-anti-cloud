@@ -115,7 +115,10 @@ cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml --diff
 ```
 
 It takes `--matrix FILE`, falling back to `$SMB_MATRIX` and then
-`/etc/samba/smb-matrix.toml`.
+`/etc/samba/smb-matrix.toml`. `--json` emits the declared matrix, the
+rendered candidate, whether the installed `shares.conf` matches it, and the
+validation result as one object — the seam the module reads, and usable by any
+other front end or script.
 
 **Your live matrix belongs at `/etc/samba/smb-matrix.toml`**, next to
 `smb.conf`, owned by root. You create it — copy the example and edit it. No

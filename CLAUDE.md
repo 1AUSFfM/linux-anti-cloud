@@ -12,7 +12,7 @@ Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live.
 **Shares** (`src/app.tsx`) is still the template's placeholder that displays the
 hostname; no matrix functionality exists in the front end yet. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
-archive and decommission. Removal is **two intents**: uninstalling deletes
+archive, decommission and `--json` (the front end's read seam). Removal is **two intents**: uninstalling deletes
 nothing and only reports (`packaging/removal-report.sh`, spliced by the Makefile
 into both the Arch `post_remove` and the RPM `%postun` — edit it there, once,
 and keep it free of `%`); `--decommission` is the explicit way to stop serving.
@@ -139,10 +139,24 @@ they are the project's identity:
 Do not add the live path to either packaging recipe, not even as protected
 config — decided 2026-09-27, reasons in the governing plan § Project work list.
 
-The planned read path follows `mietzen/smb-zfs`: one JSON-emitting command
+The read path follows `mietzen/smb-zfs`: one JSON-emitting command
 (`get-state` there) that the frontend consumes, with mutation through imperative
-subcommands. `smb-matrix-gen` will need a `--json` mode emitting the parsed
-matrix, the rendered candidate and the installed diff.
+subcommands. Here it is **`smb-matrix-gen --json`** (schema 1): the declared
+matrix, the rendered candidate, the installed delta (`in_sync`, `diff`) and
+validation. Its contract, which the front end must rely on and not re-derive:
+
+- **Exit status means the tool broke** (unreadable matrix, malformed TOML, no
+  `testparm`) — stdout is then empty. A matrix that breaks a rule
+  (`render_ok: false`), a `testparm` rejection and drift are **findings**, in the
+  payload, with exit 0.
+- **`in_sync` is computed in the generator.** Never compare hashes in JS.
+- **Key names are Samba's** (`vfs objects`, not `vfs_objects`).
+- **Known fields only** — an unknown matrix key is not emitted until someone
+  decides it may be.
+- **No runtime state.** Service state, clients and bound addresses come from
+  their own sources (binding drift: `50-smb-rebind --json`), never this.
+- **`testparm` exits 0 on unknown parameters** (it warns and ignores them), so a
+  misspelled `extra` key passes validation. Known gap, not yet decided.
 
 Note that smb-zfs *keeps its own state* and syncs Samba to it — the same
 inversion this project rejects. Borrow its seam, not its ownership model.
