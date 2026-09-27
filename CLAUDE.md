@@ -8,8 +8,10 @@ A Cockpit module for administering Samba shares from a **declarative
 device-by-share access matrix**. Generated from `cockpit-project/starter-kit`
 (commit `a206d5a`, 2026-08-13).
 
-Status: scaffold only. `src/app.tsx` is still the template's placeholder that
-displays the hostname. No matrix functionality exists yet.
+Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live.
+**Shares** (`src/app.tsx`) is still the template's placeholder that displays the
+hostname; no matrix functionality exists in the front end yet. The generator
+(`cli/smb-matrix-gen`) is complete for render, validate, diff and install.
 
 ## Commands
 
@@ -107,7 +109,7 @@ The design inverts the usual share-management GUI. **The matrix file on disk is
 the source of truth** — not a database, and not Samba's `net conf` registry:
 
 ```
-ausgpc-smb-matrix.toml   ← the only place policy is written (device × share → rw/ro/none)
+/etc/samba/smb-matrix.toml  ← the only place policy is written (device × share → rw/ro/none)
         │
         ▼
    smb-matrix-gen        ← renders it, validates with testparm, installs it
@@ -124,7 +126,14 @@ they are the project's identity:
    the single brain; the TypeScript side is presentation. The `testparm`
    validation gate lives in the generator, once.
 2. **Never become a second store of policy.** If this module is uninstalled, the
-   matrix file plus the generator remain a complete, working console.
+   matrix and the generated `shares.conf` stay in place and Samba keeps serving.
+   The generator leaves with the package; the data does not.
+
+**No package ever owns the live matrix.** The admin creates
+`/etc/samba/smb-matrix.toml`; `make install` ships only the generator
+(`$(PREFIX)/bin`) and the example (`$(PREFIX)/share/cockpit-share-control/`).
+Do not add the live path to either packaging recipe, not even as protected
+config — decided 2026-09-27, reasons in the governing plan § Project work list.
 
 The planned read path follows `mietzen/smb-zfs`: one JSON-emitting command
 (`get-state` there) that the frontend consumes, with mutation through imperative
@@ -150,9 +159,14 @@ repository**, in the AUSGPC chronicles bundle:
 - `~/chronicles/plans/ausgpc-smb-master.md` — the machine track this module
   administers. The **one-way rule** lives here: machine-side work never waits
   on this module.
-- `~/chronicles/systems/ausgpc-smb-matrix.toml` — **that machine's** live
-  matrix. It stays in the bundle because it is state, not code; this repository
-  ships `cli/smb-matrix.example.toml` instead.
+- **That machine's live matrix is leaving the bundle** (decided 2026-09-27) for
+  `/etc/samba/smb-matrix.toml`, under the second stage of
+  `~/chronicles/meta/code-moves-out-when-development-starts.md`: this project
+  now owns the matrix's format, location and lifecycle; the host owns the
+  instance. Until the move is executed it is still at
+  `~/chronicles/systems/ausgpc-smb-matrix.toml` — pass it with `--matrix`.
+  **The instance never enters this repository**, which is public; it ships
+  `cli/smb-matrix.example.toml` instead.
 
 **The generator lives here now**, in `cli/smb-matrix-gen` — moved out of the
 bundle on 2026-09-01 per `~/chronicles/meta/code-moves-out-when-development-starts.md`,

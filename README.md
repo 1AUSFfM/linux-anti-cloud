@@ -73,8 +73,14 @@ and controller over that file:
 
 The generator is the single brain and keeps its own validation gate. The module
 never reimplements that logic and never becomes a second store of policy. **If
-the module is uninstalled, the matrix file and the generator remain a complete,
-working console.**
+the module is uninstalled, your matrix and the generated Samba configuration
+stay exactly where they are, and Samba keeps serving your shares.** Removing the
+tool never changes what the network sees.
+
+One honest limit: the generator ships in the same package, so a packaged
+uninstall removes it too. What remains is complete *data* — a matrix any copy of
+the generator can render — not a working console. From a source checkout,
+`cli/smb-matrix-gen` stays usable without the module.
 
 That inversion — the GUI serving a diffable file, rather than the file being an
 export of the GUI's database — is the point of the project.
@@ -111,6 +117,13 @@ cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml --diff
 It takes `--matrix FILE`, falling back to `$SMB_MATRIX` and then
 `/etc/samba/smb-matrix.toml`.
 
+**Your live matrix belongs at `/etc/samba/smb-matrix.toml`**, next to
+`smb.conf`, owned by root. You create it — copy the example and edit it. No
+package installs, owns, overwrites or removes that file: packages ship the
+generator to `/usr/bin` and the example to
+`/usr/share/cockpit-share-control/`, and nothing else. Your access policy is
+never one `pacman -R` or `dnf remove` away from being renamed or deleted.
+
 **No releases, no packages, nothing announced.** It is developed in the open from
 the first commit because that is how the author works, not because it is ready.
 Issues and PRs are welcome but may sit; this serves one machine today.
@@ -119,7 +132,7 @@ Issues and PRs are welcome but may sit; this serves one machine today.
 
 - Python 3.11+ (for `cli/smb-matrix-gen`; `tomllib` is stdlib from 3.11)
 - Cockpit 137 or newer
-- Samba
+- Samba, including `testparm`
 - Node.js and `npm` for building
 
 ## Building and running against a live Cockpit
