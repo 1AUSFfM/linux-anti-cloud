@@ -9,7 +9,8 @@ source=("SOURCE")
 sha256sums=('SKIP')
 
 package() {
-  depends=(cockpit)
+  # python: smb-matrix-gen (tomllib, 3.11+); samba: testparm validates every candidate
+  depends=(cockpit python samba)
   cd $pkgname
   make DESTDIR="$pkgdir" install PREFIX=/usr
 }

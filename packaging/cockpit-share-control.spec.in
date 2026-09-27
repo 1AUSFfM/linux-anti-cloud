@@ -33,6 +33,9 @@ BuildRequires: nodejs-esbuild
 %endif
 
 Requires: cockpit-bridge
+# smb-matrix-gen: tomllib is stdlib from 3.11; testparm validates every candidate
+Requires: python3 >= 3.11
+Requires: /usr/bin/testparm
 
 %{NPM_PROVIDES}
 
@@ -73,5 +76,7 @@ appstream-util validate-relax --nonet %{buildroot}/%{_datadir}/metainfo/*
 %license LICENSE dist/index.js.LEGAL.txt
 %{_datadir}/cockpit/*
 %{_datadir}/metainfo/*
+%{_bindir}/smb-matrix-gen
+%{_datadir}/%{name}/
 
 %changelog

@@ -104,6 +104,12 @@ install: $(DIST_TEST) po/LINGUAS
 	msgfmt --xml -d po \
 		--template $(APPSTREAMFILE) \
 		-o $(DESTDIR)$(PREFIX)/share/metainfo/$(APPSTREAMFILE)
+	# the generator is the module's only write path to the system, so it ships
+	# with it; the example goes under share/, never to /etc -- the live matrix
+	# is the admin's and no package owns it
+	install -D -m 0755 cli/smb-matrix-gen $(DESTDIR)$(PREFIX)/bin/smb-matrix-gen
+	install -D -m 0644 cli/smb-matrix.example.toml \
+		$(DESTDIR)$(PREFIX)/share/$(RPM_NAME)/smb-matrix.example.toml
 
 # this requires a built source tree and avoids having to install anything system-wide
 devel-install: $(DIST_TEST)
