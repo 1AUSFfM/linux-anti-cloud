@@ -124,6 +124,32 @@ generator to `/usr/bin` and the example to
 `/usr/share/cockpit-share-control/`, and nothing else. Your access policy is
 never one `pacman -R` or `dnf remove` away from being renamed or deleted.
 
+## Removing it — two intents, never one
+
+**Removing the tool** keeps your shares running. The package deletes nothing it
+does not own; on removal it prints what was left in place, whether `smb.conf`
+still includes `shares.conf`, and how to stop serving if that was what you
+meant.
+
+**Decommissioning** changes what Samba serves, so it is a separate, explicit
+step — and it must run **before** the package is removed, because the generator
+leaves with it:
+
+```sh
+smb-matrix-gen --archive ~/somewhere   # just the backup: matrix, shares.conf, smb.conf
+smb-matrix-gen --decommission          # archive, then stop serving every share
+```
+
+`--archive` needs no root; the tarball carries a manifest with each file's
+hash and how to restore it, and is read back and checked before the tool
+reports success. `--decommission` archives first (into `--archive DEST`, or the
+current directory), replaces `shares.conf` with a `testparm`-checked empty stub
+and reloads Samba — printing the privileged commands and the share count it is
+about to stop, and asking you to confirm. It never deletes the matrix, so
+`smb-matrix-gen --install` undoes it. The `include` line in `smb.conf`, Samba
+accounts and firewall rules are yours to retire; it lists them and touches
+none.
+
 **No releases, no packages, nothing announced.** It is developed in the open from
 the first commit because that is how the author works, not because it is ready.
 Issues and PRs are welcome but may sit; this serves one machine today.

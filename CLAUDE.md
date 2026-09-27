@@ -11,7 +11,11 @@ device-by-share access matrix**. Generated from `cockpit-project/starter-kit`
 Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live.
 **Shares** (`src/app.tsx`) is still the template's placeholder that displays the
 hostname; no matrix functionality exists in the front end yet. The generator
-(`cli/smb-matrix-gen`) is complete for render, validate, diff and install.
+(`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
+archive and decommission. Removal is **two intents**: uninstalling deletes
+nothing and only reports (`packaging/removal-report.sh`, spliced by the Makefile
+into both the Arch `post_remove` and the RPM `%postun` — edit it there, once,
+and keep it free of `%`); `--decommission` is the explicit way to stop serving.
 
 ## Commands
 
@@ -159,12 +163,11 @@ repository**, in the AUSGPC chronicles bundle:
 - `~/chronicles/plans/ausgpc-smb-master.md` — the machine track this module
   administers. The **one-way rule** lives here: machine-side work never waits
   on this module.
-- **That machine's live matrix is leaving the bundle** (decided 2026-09-27) for
+- **That machine's live matrix left the bundle on 2026-09-27** for
   `/etc/samba/smb-matrix.toml`, under the second stage of
   `~/chronicles/meta/code-moves-out-when-development-starts.md`: this project
   now owns the matrix's format, location and lifecycle; the host owns the
-  instance. Until the move is executed it is still at
-  `~/chronicles/systems/ausgpc-smb-matrix.toml` — pass it with `--matrix`.
+  instance. The generator finds it by default — no `--matrix` needed.
   **The instance never enters this repository**, which is public; it ships
   `cli/smb-matrix.example.toml` instead.
 
