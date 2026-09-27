@@ -7,6 +7,8 @@ url='https://github.com/1AUSFfM/cockpit-share-control'
 license=(LGPL)
 source=("SOURCE")
 sha256sums=('SKIP')
+# reports what removal left behind; deletes nothing
+install=cockpit-share-control.install
 
 package() {
   # python: smb-matrix-gen (tomllib, 3.11+); samba: testparm validates every candidate

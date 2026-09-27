@@ -14,6 +14,16 @@ privileged-command disclosure policy applies to tools, not just to humans).
   smb-matrix-gen --diff           also diff the candidate against installed
   smb-matrix-gen --install        validate, then install and reload
   smb-matrix-gen --matrix FILE    which matrix to render (or $SMB_MATRIX)
+  smb-matrix-gen --archive [DEST] tarball matrix + shares.conf + smb.conf, no root
+  smb-matrix-gen --decommission   archive, then stop serving every share
+
+Removing the tool and decommissioning the shares are two intents, never one.
+Uninstalling the package deletes nothing of the admin's and Samba keeps serving;
+--decommission is the explicit way to stop, and it must run BEFORE the package
+is removed, because the generator leaves with it. It replaces shares.conf with a
+validated empty stub and reloads. It never deletes the matrix, and never touches
+the include line in smb.conf, Samba accounts or the firewall -- those are the
+admin's. Undo is a plain --install, since the matrix is still there.
 
 Passthrough (added 2026-08-27). Two escape hatches, both deliberately narrow:
 
@@ -30,11 +40,17 @@ both be written naturally in TOML.
 """
 
 import argparse
+import hashlib
+import io
 import os
+import re
+import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+from datetime import datetime
 from pathlib import Path
 
 # The matrix is DATA and belongs to the host, not to this program. It used to
@@ -166,7 +182,7 @@ def validate(candidate: Path) -> None:
     print(f"testparm: candidate OK ({SMBCONF} + {candidate})")
 
 
-def install(candidate: Path) -> None:
+def show_privileged(candidate: Path, effect: str) -> list[list[str]]:
     cmds = [
         ["sudo", "-A", "cp", str(candidate), str(TARGET)],
         ["sudo", "-A", "smbcontrol", "all", "reload-config"],
@@ -174,12 +190,142 @@ def install(candidate: Path) -> None:
     print("\nprivileged commands about to run:")
     for c in cmds:
         print("  " + " ".join(c))
-    print(f"  -> overwrites {TARGET} (generator output only) and hot-reloads Samba\n")
+    print(f"  -> {effect}\n")
+    return cmds
+
+
+def run_privileged(cmds: list[list[str]]) -> None:
     for c in cmds:
         r = subprocess.run(c)
         if r.returncode != 0:
             sys.exit(f"error: command failed ({r.returncode}): {' '.join(c)}")
+
+
+def install(candidate: Path) -> None:
+    run_privileged(show_privileged(
+        candidate, f"overwrites {TARGET} (generator output only) and hot-reloads Samba"))
     print(f"installed {TARGET} and reloaded Samba")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def archive(dest_dir: Path, matrix_path: Path) -> Path:
+    """Tarball everything needed to restore the shares exactly. No root.
+
+    The archive is read back and every member compared by hash before this
+    returns: --decommission trusts it, and the reversal order deletes the
+    matrix only once an archive is confirmed.
+    """
+    if not dest_dir.is_dir():
+        sys.exit(f"error: archive destination {dest_dir} is not a directory")
+    files = [matrix_path, TARGET, SMBCONF]
+    present = [p for p in files if p.is_file()]
+    missing = [p for p in files if not p.is_file()]
+    if not present:
+        sys.exit("error: nothing to archive -- none of "
+                 + ", ".join(str(p) for p in files) + " exists")
+
+    stamp = datetime.now().astimezone()
+    base = f"smb-matrix-archive-{socket.gethostname()}-{stamp:%Y%m%dT%H%M%S}"
+    # never overwrite an earlier archive, even one from the same second
+    name, n = base, 1
+    while (dest_dir / f"{name}.tar.gz").exists():
+        n += 1
+        name = f"{base}-{n}"
+    out = dest_dir.resolve() / f"{name}.tar.gz"
+    # read_bytes() follows a symlinked matrix: the archive holds the policy,
+    # not a link to where it used to be
+    contents = {p: p.read_bytes() for p in present}
+
+    manifest = [
+        f"smb-matrix-gen archive, {stamp.isoformat(timespec='seconds')}, "
+        f"host {socket.gethostname()}",
+        "",
+        "Each file is stored under its original absolute path. To restore:",
+        f"  sudo -A cp {name}/<path> <path>   for each file below",
+        "  testparm -s && sudo -A smbcontrol all reload-config",
+        "",
+    ]
+    manifest += [f"{sha256(contents[p])}  {p}" for p in present]
+    manifest += [f"(absent when archived)  {p}" for p in missing]
+
+    with out.open("xb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+        members = [(f"{name}{p}", contents[p]) for p in present]
+        members.append((f"{name}/MANIFEST", ("\n".join(manifest) + "\n").encode()))
+        for arcname, data in members:
+            info = tarfile.TarInfo(arcname)
+            info.size, info.mode, info.mtime = len(data), 0o644, int(stamp.timestamp())
+            tar.addfile(info, io.BytesIO(data))
+
+    with tarfile.open(out) as tar:
+        for p in present:
+            got = tar.extractfile(f"{name}{p}").read()
+            if sha256(got) != sha256(contents[p]):
+                sys.exit(f"error: {out} does not hold {p} intact -- do not rely on it")
+
+    print(f"archived to {out}")
+    for p in present:
+        print(f"  {p}")
+    for p in missing:
+        print(f"  {p}  (absent, recorded as such)")
+    return out
+
+
+DECOMMISSIONED = """# /etc/samba/shares.conf — DECOMMISSIONED by smb-matrix-gen, {when}.
+#
+# No shares are served from here. The policy was archived to
+#   {archive}
+# and the matrix at {matrix} was not touched.
+# To serve its shares again: smb-matrix-gen --install
+"""
+
+
+def installed_shares() -> list[str]:
+    """Section names in the installed shares.conf -- what Samba serves now."""
+    if not TARGET.is_file():
+        return []
+    return re.findall(r"^\s*\[([^\]]+)\]", TARGET.read_text(), re.MULTILINE)
+
+
+def decommission(dest_dir: Path, matrix_path: Path, assume_yes: bool) -> None:
+    if not TARGET.is_file():
+        sys.exit(f"nothing to decommission: {TARGET} does not exist")
+    if "DECOMMISSIONED by smb-matrix-gen" in TARGET.read_text():
+        print(f"{TARGET} is already the decommissioned stub; nothing to do")
+        return
+    served = installed_shares()
+
+    out = archive(dest_dir, matrix_path)
+    stub = DECOMMISSIONED.format(
+        when=datetime.now().astimezone().isoformat(timespec="seconds"),
+        archive=out, matrix=matrix_path)
+    with tempfile.NamedTemporaryFile("w", suffix=".shares.conf", delete=False) as fh:
+        fh.write(stub)
+        candidate = Path(fh.name)
+    try:
+        print(f"\ncandidate: {candidate}")
+        validate(candidate)
+        cmds = show_privileged(
+            candidate,
+            f"overwrites {TARGET} with an empty stub and hot-reloads Samba: "
+            f"STOPS SERVING {len(served)} share(s)"
+            + (f" ({', '.join(served)})" if served else "")
+            + ", and drops any [globals] passthrough lines it carried")
+        print("not touched, and the admin's to retire: the include line in "
+              f"{SMBCONF}, Samba accounts (pdbedit -L), firewall rules, and "
+              f"the matrix itself\n")
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                sys.exit("refusing: no terminal to confirm on -- pass --yes")
+            if input("type 'decommission' to proceed: ").strip() != "decommission":
+                sys.exit("aborted; nothing changed (the archive was kept)")
+        run_privileged(cmds)
+    finally:
+        candidate.unlink(missing_ok=True)
+    print(f"decommissioned: {TARGET} serves nothing. "
+          f"Undo with smb-matrix-gen --install")
 
 
 def main() -> None:
@@ -189,13 +335,35 @@ def main() -> None:
     ap.add_argument("--matrix", metavar="FILE",
                     default=os.environ.get("SMB_MATRIX", str(DEFAULT_MATRIX)),
                     help=f"matrix to render (default: $SMB_MATRIX or {DEFAULT_MATRIX})")
+    ap.add_argument("--archive", metavar="DEST", nargs="?", const=".",
+                    help="tarball the matrix, installed shares.conf and smb.conf "
+                         "into directory DEST (default: .), then exit")
+    ap.add_argument("--decommission", action="store_true",
+                    help="archive (into --archive DEST, default .), then replace "
+                         "shares.conf with an empty stub and reload -- stops "
+                         "serving every share; run before removing the package")
+    ap.add_argument("--yes", action="store_true",
+                    help="skip --decommission's confirmation prompt")
     args = ap.parse_args()
+    if (args.decommission or args.archive) and (args.install or args.diff):
+        ap.error("--archive and --decommission do not combine with --install or --diff")
 
     # Absolute, so the header names the same file however the tool was called;
     # a relative --matrix used to show up as a spurious diff against the
     # installed copy. abspath, not resolve(): a symlinked matrix keeps the name
     # the admin gave it.
     matrix_path = Path(os.path.abspath(Path(args.matrix).expanduser()))
+
+    # Both work without a renderable matrix: retiring a broken policy must
+    # not depend on the policy rendering.
+    dest = Path(args.archive or ".").expanduser()
+    if args.decommission:
+        decommission(dest, matrix_path, args.yes)
+        return
+    if args.archive:
+        archive(dest, matrix_path)
+        return
+
     if not matrix_path.is_file():
         sys.exit(f"error: no matrix at {matrix_path}\n"
                  f"       pass --matrix FILE, or set SMB_MATRIX, or create "

@@ -30,6 +30,7 @@
 
 # subdirs (/subdir/...)
 /packaging/arch/PKGBUILD
+/packaging/arch/cockpit-share-control.install
 /packaging/debian/changelog
 /po/*.pot
 /po/LINGUAS

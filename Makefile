@@ -78,12 +78,20 @@ po/LINGUAS:
 # Build/Install/dist
 #
 
-$(SPEC): packaging/$(SPEC).in $(DIST_TEST)
+# the removal report is spliced in whole by line, never passed through awk -v,
+# which would interpret the backslashes in its regexes
+$(SPEC): packaging/$(SPEC).in packaging/removal-report.sh $(DIST_TEST)
 	provides=$$(awk '{print "Provides: bundled(npm(" $$1 ")) = " $$2}' runtime-npm-modules.txt); \
-	awk -v p="$$provides" '{gsub(/%{VERSION}/, "$(VERSION)"); gsub(/%{NPM_PROVIDES}/, p)}1' $< > $@
+	awk -v p="$$provides" 'FNR==NR {r = r $$0 "\n"; next} \
+		/^%{REMOVAL_REPORT}$$/ {printf "%s", r; next} \
+		{gsub(/%{VERSION}/, "$(VERSION)"); gsub(/%{NPM_PROVIDES}/, p)}1' \
+		packaging/removal-report.sh $< > $@
 
-packaging/arch/PKGBUILD: packaging/arch/PKGBUILD.in
+packaging/arch/PKGBUILD: packaging/arch/PKGBUILD.in packaging/arch/$(RPM_NAME).install
 	sed 's/VERSION/$(VERSION)/; s/SOURCE/$(TARFILE)/' $< > $@
+
+packaging/arch/$(RPM_NAME).install: packaging/removal-report.sh
+	{ echo 'post_remove() {'; cat $<; echo '}'; } > $@
 
 $(DIST_TEST): $(NODE_MODULES_TEST) $(COCKPIT_REPO_STAMP) $(shell find src/ -type f) package.json build.js
 	NODE_ENV=$(NODE_ENV) ./build.js
@@ -93,7 +101,7 @@ watch: $(NODE_MODULES_TEST) $(COCKPIT_REPO_STAMP)
 
 clean:
 	rm -rf dist/
-	rm -f $(SPEC) packaging/arch/PKGBUILD
+	rm -f $(SPEC) packaging/arch/PKGBUILD packaging/arch/$(RPM_NAME).install
 	rm -f po/LINGUAS
 	rm -f metafile.json runtime-npm-modules.txt
 
@@ -137,7 +145,7 @@ $(TARFILE): $(DIST_TEST) $(SPEC) packaging/arch/PKGBUILD
 	tar --xz $(TAR_ARGS) -cf $(TARFILE) --transform 's,^,$(RPM_NAME)/,' \
 		--exclude packaging/$(SPEC).in --exclude node_modules \
 		$$(git ls-files) $(COCKPIT_REPO_FILES) $(NODE_MODULES_TEST) $(DIST_TEST) \
-		$(SPEC) packaging/arch/PKGBUILD dist/
+		$(SPEC) packaging/arch/PKGBUILD packaging/arch/$(RPM_NAME).install dist/
 
 $(NODE_CACHE): $(NODE_MODULES_TEST)
 	tools/node-modules runtime-tar $(NODE_CACHE)

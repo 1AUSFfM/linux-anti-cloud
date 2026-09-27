@@ -71,6 +71,12 @@ appstream-util validate-relax --nonet %{buildroot}/%{_datadir}/metainfo/*
 # this can't be meaningfully tested during package build; tests happen through
 # FMF (see plans/all.fmf) during package gating
 
+# $1 == 0 is a full erase, not the old half of an upgrade. Deletes nothing.
+%postun
+if [ "$1" -eq 0 ]; then
+%{REMOVAL_REPORT}
+fi
+
 %files
 %doc README.md
 %license LICENSE dist/index.js.LEGAL.txt
