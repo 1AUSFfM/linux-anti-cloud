@@ -172,9 +172,17 @@ and the reasoning behind every design choice above — lives **outside this
 repository**, in the AUSGPC chronicles bundle:
 
 - `~/chronicles/plans/ausgpc-cockpit-share-control.md` — **this module's
-  governing plan.** Milestones, structure, naming, and the reasoning behind
-  every design decision. **Extracted 2026-09-01** from the file-master plan's
-  § Track B, which had outgrown being a section of another plan.
+  governing plan.** Status, milestones, the decision register and the next
+  milestone's steps. **Extracted 2026-09-01** from the file-master plan's
+  § Track B, which had outgrown being a section of another plan. Since
+  2026-11-18 it is split, and three files sit beside it:
+  - `…-decisions.md` — **the reasoning behind every design decision**:
+    structure, naming, B2's design, the structural rules, package scope.
+  - `…-fieldlog.md` — what was built and checked, milestone by milestone;
+    decisions taken during B1 are argued there.
+  - `~/chronicles/systems/ausgpc-cockpit-share-control.md` and its
+    `-howto.md` — what is installed and running on AUSGPC now, and how to
+    operate it.
 - `~/chronicles/meta/anti-cloud-one-copy-authority.md` — **the positioning this
   project is held against**, including a three-question decision test every
   proposed feature must answer.
