@@ -35,6 +35,8 @@ BuildRequires: nodejs-esbuild
 Requires: cockpit-bridge
 # smb-matrix-gen: tomllib is stdlib from 3.11; testparm validates every candidate
 Requires: python3 >= 3.11
+# smb-matrix-gen --edit rewrites the matrix keeping every comment (D14)
+Requires: python3-tomlkit
 Requires: /usr/bin/testparm
 
 %{NPM_PROVIDES}

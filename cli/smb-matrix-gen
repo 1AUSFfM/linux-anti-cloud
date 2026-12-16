@@ -18,6 +18,11 @@ privileged-command disclosure policy applies to tools, not just to humans).
   smb-matrix-gen --decommission   archive, then stop serving every share
   smb-matrix-gen --json           one JSON blob: matrix, candidate, installed
                                   delta, validation -- the front end's read seam
+  smb-matrix-gen --edit OPS       write a CANDIDATE matrix (tomlkit, comments
+                                  kept) and its shares.conf, validate both, and
+                                  print them as JSON with the privileged
+                                  commands that would apply them -- the write seam
+  smb-matrix-gen --discard DIR    remove a candidate directory from --edit
 
 Removing the tool and decommissioning the shares are two intents, never one.
 Uninstalling the package deletes nothing of the admin's and Samba keeps serving;
@@ -607,6 +612,183 @@ def emit_json(matrix_path: Path) -> None:
     sys.stdout.write("\n")
 
 
+# --- editing (B2, decisions D14 and D16) -------------------------------------
+#
+# The page never writes the matrix. It asks for an edit; the generator, as the
+# user, writes a candidate matrix with tomlkit (every comment and blank line
+# kept), verifies it, renders and validates the shares.conf it implies, and
+# answers with the exact privileged commands that would put both in place.
+# Root then runs only those fixed system commands -- never project code.
+
+ACCESS = ("rw", "ro", "none")
+EDIT_PREFIX = "smb-matrix-edit-"
+
+
+class RequestError(Exception):
+    """The edit request itself is wrong (unknown share, bad value): usage error."""
+
+
+def parse_edits(raw: str) -> list[dict]:
+    try:
+        ops = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise RequestError(f"edits are not JSON: {e}") from None
+    if not isinstance(ops, list) or not ops:
+        raise RequestError("edits must be a non-empty JSON list of operations")
+    for op in ops:
+        if not isinstance(op, dict) or op.get("op") != "set-access":
+            raise RequestError(f"unknown operation {op!r}; known: set-access")
+        if set(op) != {"op", "share", "user", "access"}:
+            raise RequestError(f"set-access takes share, user and access: {op!r}")
+        if op["access"] not in ACCESS:
+            raise RequestError(f"access must be one of {', '.join(ACCESS)}: {op!r}")
+        if not isinstance(op["share"], str) or not isinstance(op["user"], str) or not op["user"]:
+            raise RequestError(f"share and user must be strings: {op!r}")
+    return ops
+
+
+def set_access(rw: list, ro: list, user: str, access: str) -> None:
+    """One cell of the grid, on any list-like pair (plain lists or tomlkit
+    arrays): order kept, a new grant appended at the end."""
+    for lst, level in ((rw, "rw"), (ro, "ro")):
+        if access == level:
+            if user not in lst:
+                lst.append(user)
+        else:
+            while user in lst:
+                lst.remove(user)
+
+
+def apply_edits(text: str, ops: list[dict]) -> tuple[str, dict]:
+    """(new matrix text, the data it must parse to). Raises RequestError or
+    ToolError; the latter when tomlkit's text does not parse to exactly the
+    intended data -- the semantic check D14 requires of every edit."""
+    import tomlkit  # the generator's one non-stdlib dependency, and only here
+
+    expected = tomllib.loads(text)
+    doc = tomlkit.parse(text)
+    for op in ops:
+        shares = expected.get("shares") or {}
+        if op["share"] not in shares:
+            raise RequestError(f"no share [{op['share']}] in the matrix")
+        plain = shares[op["share"]]
+        plain.setdefault("rw", [])
+        plain.setdefault("ro", [])
+        set_access(plain["rw"], plain["ro"], op["user"], op["access"])
+
+        table = doc["shares"][op["share"]]
+        for key in ("rw", "ro"):
+            if key not in table:
+                table[key] = tomlkit.array()
+        set_access(table["rw"], table["ro"], op["user"], op["access"])
+
+    new_text = tomlkit.dumps(doc)
+    if tomllib.loads(new_text) != expected:
+        raise ToolError("the edited matrix does not parse to the intended change; "
+                        "nothing was written -- report this as a bug")
+    return new_text, expected
+
+
+def install_cmd(src: Path, target: Path) -> list[str]:
+    """`install` keeping the target's owner and mode (root:root 0644 if new)."""
+    try:
+        st = target.stat()
+        uid, gid, mode = st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        uid, gid, mode = 0, 0, 0o644
+    return ["install", "-o", str(uid), "-g", str(gid), "-m", f"{mode:04o}",
+            str(src), str(target)]
+
+
+def emit_edit(matrix_path: Path, raw_ops: str) -> None:
+    """--edit: candidate matrix + candidate shares.conf + the commands to apply.
+
+    Exit status as for --json: non-zero when the tool broke or the request is
+    wrong; a candidate that breaks a rule is a finding, with no commands.
+    """
+    try:
+        ops = parse_edits(raw_ops)
+        original = matrix_path.read_text()
+        new_text, expected = apply_edits(original, ops)
+    except RequestError as e:
+        sys.exit(f"error: {e}")
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        sys.exit(f"error: cannot read matrix {matrix_path}: {e}")
+
+    payload = {
+        "schema": 1,
+        "matrix": {"path": str(matrix_path), "base_sha256": sha256(original.encode())},
+        "edits": ops,
+        "changed": new_text != original,
+        "candidate": None,
+        "validation": {"render_ok": None, "testparm_ok": None, "message": ""},
+        "apply": None,
+    }
+    if payload["changed"]:
+        parent = os.environ.get("XDG_RUNTIME_DIR") or None
+        work = Path(tempfile.mkdtemp(prefix=EDIT_PREFIX, dir=parent))
+        cand_matrix = work / "smb-matrix.toml"
+        cand_matrix.write_text(new_text)
+        cand_matrix.chmod(0o644)
+        payload["candidate"] = {
+            "dir": str(work),
+            "matrix": {
+                "path": str(cand_matrix), "sha256": sha256(new_text.encode()),
+                "diff": "".join(difflib.unified_diff(
+                    original.splitlines(keepends=True), new_text.splitlines(keepends=True),
+                    fromfile=str(matrix_path), tofile="candidate")),
+            },
+            "shares_conf": None,
+        }
+        v = payload["validation"]
+        try:
+            # rendered under the REAL matrix path: the header names it, and
+            # --json compares the installed file to exactly this text
+            conf = render(expected, matrix_path)
+            v["render_ok"] = True
+        except MatrixError as e:
+            v.update(render_ok=False, message=str(e))
+        if v["render_ok"]:
+            cand_conf = work / "shares.conf"
+            cand_conf.write_text(conf)
+            cand_conf.chmod(0o644)
+            try:
+                ok, message = testparm_check(cand_conf)
+            except FileNotFoundError as e:
+                sys.exit(f"error: cannot validate: {e}")
+            v.update(testparm_ok=ok, message=message)
+            installed = TARGET.read_text() if TARGET.is_file() else ""
+            payload["candidate"]["shares_conf"] = {
+                "path": str(cand_conf), "sha256": sha256(conf.encode()),
+                "diff": "".join(difflib.unified_diff(
+                    installed.splitlines(keepends=True), conf.splitlines(keepends=True),
+                    fromfile=str(TARGET), tofile="candidate")),
+            }
+            if ok:
+                # matrix first: it is the truth; if a later step fails, the
+                # page shows drift, which is what it exists to show (D16)
+                payload["apply"] = [
+                    install_cmd(cand_matrix, Path(os.path.realpath(matrix_path))),
+                    install_cmd(cand_conf, TARGET),
+                    ["smbcontrol", "all", "reload-config"],
+                ]
+    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+def discard(work: Path) -> None:
+    """Remove a candidate directory --edit made, and nothing else."""
+    work = Path(os.path.abspath(work))
+    if not work.name.startswith(EDIT_PREFIX) or not work.is_dir() or work.is_symlink():
+        sys.exit(f"error: {work} is not a candidate directory from --edit")
+    extra = {p.name for p in work.iterdir()} - {"smb-matrix.toml", "shares.conf"}
+    if extra:
+        sys.exit(f"error: {work} holds files --edit did not write: {', '.join(sorted(extra))}")
+    for p in work.iterdir():
+        p.unlink()
+    work.rmdir()
+
+
 def main() -> None:
     try:
         _main()
@@ -630,12 +812,23 @@ def _main() -> None:
                          "serving every share; run before removing the package")
     ap.add_argument("--yes", action="store_true",
                     help="skip --decommission's confirmation prompt")
+    ap.add_argument("--edit", metavar="OPS",
+                    help="edit the matrix as JSON operations (or - for stdin), e.g. "
+                         "'[{\"op\": \"set-access\", \"share\": \"data\", \"user\": "
+                         "\"bob\", \"access\": \"ro\"}]'; writes a candidate, never the "
+                         "matrix, and prints it as JSON with the commands that would "
+                         "apply it")
+    ap.add_argument("--discard", metavar="DIR",
+                    help="remove a candidate directory written by --edit")
     ap.add_argument("--json", action="store_true",
                     help="emit matrix, candidate, installed delta and validation "
                          "as one JSON object; exits non-zero only if the tool broke")
     args = ap.parse_args()
-    if args.json and (args.install or args.diff or args.archive or args.decommission):
-        ap.error("--json does not combine with other actions")
+    actions = [a for a in ("json", "edit", "discard", "install", "diff", "archive",
+                           "decommission") if getattr(args, a)]
+    for single in ("json", "edit", "discard"):
+        if getattr(args, single) and len(actions) > 1:
+            ap.error(f"--{single} does not combine with other actions")
     if (args.decommission or args.archive) and (args.install or args.diff):
         ap.error("--archive and --decommission do not combine with --install or --diff")
 
@@ -656,6 +849,12 @@ def _main() -> None:
         return
     if args.json:
         emit_json(matrix_path)
+        return
+    if args.discard:
+        discard(Path(args.discard))
+        return
+    if args.edit:
+        emit_edit(matrix_path, sys.stdin.read() if args.edit == "-" else args.edit)
         return
 
     if not matrix_path.is_file():

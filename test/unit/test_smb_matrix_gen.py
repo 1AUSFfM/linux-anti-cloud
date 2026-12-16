@@ -213,3 +213,158 @@ def test_json_reports_a_refused_key_as_a_finding(tmp_path):
     v = json.loads(r.stdout)["validation"]
     assert v["render_ok"] is False
     assert "'directory' (Samba reads it as 'path')" in v["message"]
+
+
+# --- --edit: the write seam (D14, D16) ------------------------------------------
+
+MATRIX = '''# policy for the test host -- this comment must survive every edit
+
+[shares.t]
+path = "{path}"
+force_user = "fs"
+hosts = ["10.0.0.0/24"]  # LAN only
+rw = ["alice", "bob"]
+ro = []
+
+[shares.u]
+# a second share, untouched by the edits below
+path = "{path}"
+force_user = "fs"
+hosts = ["10.0.0.0/24"]
+rw = ["alice"]
+ro = ["bob"]
+'''
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    """A matrix, smb.conf and installed shares.conf, all under tmp_path."""
+    share_dir = tmp_path / "share"
+    share_dir.mkdir()
+    matrix = tmp_path / "smb-matrix.toml"
+    matrix.write_text(MATRIX.format(path=share_dir))
+    target = tmp_path / "shares.conf"
+    smbconf = tmp_path / "smb.conf"
+    smbconf.write_text(f"[global]\n   server role = standalone\n   include = {target}\n")
+    monkeypatch.setattr(gen, "TARGET", target)
+    monkeypatch.setattr(gen, "SMBCONF", smbconf)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    import tomllib
+    target.write_text(gen.render(tomllib.loads(matrix.read_text()), matrix))
+    target.chmod(0o640)
+    return matrix
+
+
+def edit(capsys, matrix, *ops):
+    gen.emit_edit(matrix, json.dumps(list(ops)))
+    return json.loads(capsys.readouterr().out)
+
+
+def access(share, user, level):
+    return {"op": "set-access", "share": share, "user": user, "access": level}
+
+
+def test_edit_moves_one_user_and_keeps_every_comment(host, capsys):
+    before = host.read_text()
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    assert out["changed"] is True
+    assert out["matrix"]["base_sha256"] == gen.sha256(before.encode())
+    assert host.read_text() == before, "--edit must never write the matrix"
+    cand = Path(out["candidate"]["matrix"]["path"]).read_text()
+    changed = [ln for ln in out["candidate"]["matrix"]["diff"].splitlines()
+               if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    assert changed == ['-rw = ["alice", "bob"]', '-ro = []', '+rw = ["alice"]', '+ro = ["bob"]']
+    assert "this comment must survive" in cand and "# LAN only" in cand
+    assert out["validation"] == {"render_ok": True, "testparm_ok": True, "message": ""}
+
+
+def test_edit_offers_exactly_the_three_fixed_commands(host, capsys):
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    st = gen.TARGET.stat()
+    cand = out["candidate"]
+    assert out["apply"] == [
+        ["install", "-o", str(host.stat().st_uid), "-g", str(host.stat().st_gid), "-m", "0644",
+         cand["matrix"]["path"], str(host)],
+        ["install", "-o", str(st.st_uid), "-g", str(st.st_gid), "-m", "0640",
+         cand["shares_conf"]["path"], str(gen.TARGET)],
+        ["smbcontrol", "all", "reload-config"],
+    ]
+
+
+def test_applying_the_candidate_leaves_the_host_in_sync(host, capsys):
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    shutil.copy(out["candidate"]["matrix"]["path"], host)
+    shutil.copy(out["candidate"]["shares_conf"]["path"], gen.TARGET)
+    gen.emit_json(host)
+    j = json.loads(capsys.readouterr().out)
+    assert j["installed"]["in_sync"] is True
+    assert j["matrix"]["shares"]["t"]["ro"] == ["bob"]
+
+
+def test_edit_to_nobody_is_a_finding_without_commands(host, capsys):
+    out = edit(capsys, host, access("t", "alice", "none"), access("t", "bob", "none"))
+    assert out["validation"]["render_ok"] is False
+    assert "grants access to nobody" in out["validation"]["message"]
+    assert out["apply"] is None and out["candidate"]["shares_conf"] is None
+
+
+def test_edit_that_changes_nothing_writes_nothing(host, capsys, tmp_path):
+    out = edit(capsys, host, access("t", "alice", "rw"))
+    assert out["changed"] is False and out["candidate"] is None and out["apply"] is None
+    assert not list(tmp_path.glob(gen.EDIT_PREFIX + "*"))
+
+
+def test_new_user_is_appended(host, capsys):
+    out = edit(capsys, host, access("u", "carol", "rw"))
+    assert 'rw = ["alice", "carol"]' in Path(out["candidate"]["matrix"]["path"]).read_text()
+
+
+@pytest.mark.parametrize("raw", [
+    "not json", "[]", '[{"op": "drop-share", "share": "t"}]',
+    '[{"op": "set-access", "share": "t", "user": "bob", "access": "admin"}]',
+    '[{"op": "set-access", "share": "nope", "user": "bob", "access": "ro"}]',
+    '[{"op": "set-access", "share": "t", "user": "", "access": "ro"}]',
+])
+def test_bad_request_is_a_usage_error(host, raw):
+    with pytest.raises(SystemExit) as e:
+        gen.emit_edit(host, raw)
+    assert str(e.value).startswith("error:")
+
+
+def test_tomlkit_divergence_is_caught(host, monkeypatch):
+    import tomlkit
+    real = tomlkit.dumps
+    monkeypatch.setattr(tomlkit, "dumps", lambda doc: real(doc).replace('"fs"', '"root"', 1))
+    with pytest.raises(gen.ToolError, match="does not parse to the intended change"):
+        gen.apply_edits(host.read_text(), [access("t", "bob", "ro")])
+
+
+def test_discard_removes_only_a_candidate_directory(host, capsys, tmp_path):
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    work = Path(out["candidate"]["dir"])
+    gen.discard(work)
+    assert not work.exists()
+    with pytest.raises(SystemExit):
+        gen.discard(tmp_path)
+    other = tmp_path / (gen.EDIT_PREFIX + "x")
+    other.mkdir()
+    (other / "keep.txt").write_text("")
+    with pytest.raises(SystemExit):
+        gen.discard(other)
+    assert (other / "keep.txt").exists()
+
+
+@pytest.mark.skipif(not LIVE.is_file(), reason="no live matrix on this host")
+def test_edit_on_a_copy_of_the_live_matrix(tmp_path, capsys, monkeypatch):
+    """Real smb.conf and shares.conf are read, never written."""
+    import tomllib
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    m = tmp_path / "live.toml"
+    m.write_text(LIVE.read_text())
+    name, s = next(iter(tomllib.loads(m.read_text())["shares"].items()))
+    user = s["rw"][-1] if len(s["rw"]) > 1 else "probe-user"
+    out = edit(capsys, m, access(name, user, "ro"))
+    assert out["validation"]["testparm_ok"] is True
+    changed = [ln for ln in out["candidate"]["matrix"]["diff"].splitlines()
+               if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+    assert len(changed) <= 4

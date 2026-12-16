@@ -16,7 +16,10 @@ yet. The page finds the generator on the bridge's PATH, falling back to
 `~/.local/bin` (linked by `make devel-install`) — **unprivileged calls only**;
 a privileged apply must never resolve through that fallback. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
-archive, decommission and `--json` (the front end's read seam). Removal is **two intents**: uninstalling deletes
+archive, decommission, `--json` (the front end's read seam) and `--edit` (the
+write seam, B2: a tomlkit-written candidate matrix and shares.conf plus the
+three fixed root commands that would install them — root never runs project
+code, D16). Removal is **two intents**: uninstalling deletes
 nothing and only reports (`packaging/removal-report.sh`, spliced by the Makefile
 into both the Arch `post_remove` and the RPM `%postun` — edit it there, once,
 and keep it free of `%`); `--decommission` is the explicit way to stop serving.

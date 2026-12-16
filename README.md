@@ -121,7 +121,11 @@ It takes `--matrix FILE`, falling back to `$SMB_MATRIX` and then
 `/etc/samba/smb-matrix.toml`. `--json` emits the declared matrix, the
 rendered candidate, whether the installed `shares.conf` matches it, and the
 validation result as one object — the seam the module reads, and usable by any
-other front end or script.
+other front end or script. `--edit` is the write seam: given JSON operations
+(`set-access` so far), it writes a **candidate** matrix — comments and layout
+kept — and the `shares.conf` it implies, validates both, and prints them with
+the exact privileged commands that would install them. It never writes the
+matrix itself.
 
 **Your live matrix belongs at `/etc/samba/smb-matrix.toml`**, next to
 `smb.conf`, owned by root. You create it — copy the example and edit it. No
@@ -163,6 +167,7 @@ Issues and PRs are welcome but may sit; this serves one machine today.
 ## Requirements
 
 - Python 3.11+ (for `cli/smb-matrix-gen`; `tomllib` is stdlib from 3.11)
+- `tomlkit` (`python-tomlkit` / `python3-tomlkit`), for `smb-matrix-gen --edit` only
 - Cockpit 137 or newer
 - Samba, including `testparm`
 - Node.js and `npm` for building

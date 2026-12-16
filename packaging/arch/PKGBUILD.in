@@ -12,7 +12,8 @@ install=cockpit-share-control.install
 
 package() {
   # python: smb-matrix-gen (tomllib, 3.11+); samba: testparm validates every candidate
-  depends=(cockpit python samba)
+  # python-tomlkit: --edit rewrites the matrix keeping every comment (D14)
+  depends=(cockpit python python-tomlkit samba)
   cd $pkgname
   make DESTDIR="$pkgdir" install PREFIX=/usr
 }
