@@ -440,3 +440,31 @@ def test_edit_on_a_copy_of_the_live_matrix(tmp_path, capsys, monkeypatch):
     changed = [ln for ln in out["candidate"]["matrix"]["diff"].splitlines()
                if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
     assert len(changed) <= 4
+
+
+def test_sweep_removes_old_candidates_and_keeps_young_ones(host, capsys):
+    old = Path(edit(capsys, host, access("t", "bob", "ro"))["candidate"]["dir"])
+    young = Path(edit(capsys, host, access("t", "bob", "none"))["candidate"]["dir"])
+    t = old.stat().st_mtime
+    os.utime(old, (t - gen.SWEEP_AGE - 1, t - gen.SWEEP_AGE - 1))
+    out = gen.sweep(now=t)
+    assert out == {"removed": [str(old)], "young": [str(young)], "refused": []}
+    assert not old.exists() and young.exists()
+
+
+def test_sweep_leaves_a_planted_directory_and_says_why(host, capsys, tmp_path):
+    work = Path(edit(capsys, host, access("t", "bob", "ro"))["candidate"]["dir"])
+    (work / "planted").write_text("x")
+    stranger = tmp_path / (gen.EDIT_PREFIX + "file")
+    stranger.write_text("not a directory")
+    out = gen.sweep(now=work.stat().st_mtime + 10 * gen.SWEEP_AGE)
+    assert out["removed"] == [] and out["young"] == []
+    assert {r["dir"] for r in out["refused"]} == {str(work), str(stranger)}
+    assert work.exists() and stranger.exists()
+
+
+def test_sweep_cli_prints_json(host, capsys, tmp_path):
+    r = subprocess.run([sys.executable, str(GEN), "--sweep"], capture_output=True, text=True,
+                       env={**os.environ, "XDG_RUNTIME_DIR": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"removed": [], "young": [], "refused": []}

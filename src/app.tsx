@@ -76,6 +76,11 @@ const discardCandidate = (dir: string) =>
                   { err: "message" })
             .catch((ex: Error) => console.warn("smb-matrix-gen --discard:", ex.message));
 
+/* Candidates a page left behind (a closed tab, an ended session) are removed
+ * once they are an hour old; a younger one may be another open tab's. */
+const SWEEPER = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin" exec smb-matrix-gen --sweep'];
+type SweepResult = { removed: string[], young: string[], refused: { dir: string, reason: string }[] };
+
 type Access = "rw" | "ro" | "none";
 
 interface SetAccess {
@@ -607,6 +612,18 @@ export const Application = () => {
 
     useEffect(refresh, [refresh]);
 
+    const [sweepRefused, setSweepRefused] = useState<SweepResult["refused"]>([]);
+    useEffect(() => {
+        cockpit.spawn(SWEEPER, { err: "message" })
+                .then((out: string) => {
+                    const r: SweepResult = JSON.parse(out);
+                    if (r.removed.length > 0)
+                        console.info("smb-matrix-gen --sweep removed", r.removed);
+                    setSweepRefused(r.refused);
+                })
+                .catch((ex: Error) => console.warn("smb-matrix-gen --sweep:", ex.message));
+    }, []);
+
     /* --- editing ------------------------------------------------------ */
     /* the candidate the apply dialog holds; never discarded under it */
     const held = useRef<{ dir: string } | null>(null);
@@ -813,6 +830,13 @@ export const Application = () => {
     } else if (payload) {
         content = (
             <Stack hasGutter>
+                {sweepRefused.length > 0 &&
+                    <StackItem>
+                        <Alert isInline variant="warning" title={_("Left-over candidate directories were not removed")}>
+                            <p>{_("They hold something smb-matrix-gen did not write, so they are left for you to look at:")}</p>
+                            <ul>{sweepRefused.map(r => <li key={r.dir}><code>{r.reason}</code></li>)}</ul>
+                        </Alert>
+                    </StackItem>}
                 <StackItem>
                     <StatusCard p={payload} onRefresh={refresh} />
                 </StackItem>

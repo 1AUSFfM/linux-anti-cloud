@@ -27,6 +27,8 @@ privileged-command disclosure policy applies to tools, not just to humans).
                                   that would put the previous files back --
                                   the write seam
   smb-matrix-gen --discard DIR    remove a candidate directory from --edit
+  smb-matrix-gen --sweep          remove your candidates older than an hour,
+                                  left by a page that closed without discarding
 
 Removing the tool and decommissioning the shares are two intents, never one.
 Uninstalling the package deletes nothing of the admin's and Samba keeps serving;
@@ -75,6 +77,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -770,8 +773,7 @@ def emit_edit(matrix_path: Path, raw_ops: str) -> None:
         "restore": None,
     }
     if payload["changed"]:
-        parent = os.environ.get("XDG_RUNTIME_DIR") or None
-        work = Path(tempfile.mkdtemp(prefix=EDIT_PREFIX, dir=parent))
+        work = Path(tempfile.mkdtemp(prefix=EDIT_PREFIX, dir=edit_parent()))
         cand_matrix = work / "smb-matrix.toml"
         cand_matrix.write_text(new_text)
         cand_matrix.chmod(0o644)
@@ -838,11 +840,10 @@ def emit_edit(matrix_path: Path, raw_ops: str) -> None:
     sys.stdout.write("\n")
 
 
-def discard(work: Path) -> None:
-    """Remove a candidate directory --edit made, and nothing else."""
-    work = Path(os.path.abspath(work))
+def discard_problem(work: Path) -> str | None:
+    """Why WORK is not a candidate directory --edit made, or None if it is."""
     if not work.name.startswith(EDIT_PREFIX) or not work.is_dir() or work.is_symlink():
-        sys.exit(f"error: {work} is not a candidate directory from --edit")
+        return f"{work} is not a candidate directory from --edit"
     files = {"smb-matrix.toml", "shares.conf"}
     prev = work / "previous"
     extra = {p.name for p in work.iterdir()} - files - {"previous"}
@@ -852,7 +853,12 @@ def discard(work: Path) -> None:
         else:
             extra |= {f"previous/{p.name}" for p in prev.iterdir()} - {f"previous/{f}" for f in files}
     if extra:
-        sys.exit(f"error: {work} holds files --edit did not write: {', '.join(sorted(extra))}")
+        return f"{work} holds files --edit did not write: {', '.join(sorted(extra))}"
+    return None
+
+
+def _remove_candidate(work: Path) -> None:
+    prev = work / "previous"
     if prev.exists():
         for p in prev.iterdir():
             p.unlink()
@@ -860,6 +866,43 @@ def discard(work: Path) -> None:
     for p in work.iterdir():
         p.unlink()
     work.rmdir()
+
+
+def discard(work: Path) -> None:
+    """Remove a candidate directory --edit made, and nothing else."""
+    work = Path(os.path.abspath(work))
+    problem = discard_problem(work)
+    if problem:
+        sys.exit(f"error: {problem}")
+    _remove_candidate(work)
+
+
+# A candidate younger than this may belong to the page open in another tab;
+# each edit writes a fresh one, so an hour without an edit means it is left over.
+SWEEP_AGE = 3600
+
+
+def edit_parent() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+
+
+def sweep(now: float | None = None) -> dict:
+    """Remove this user's candidates older than SWEEP_AGE; never anything else."""
+    now = time.time() if now is None else now
+    out: dict = {"removed": [], "young": [], "refused": []}
+    for work in sorted(edit_parent().glob(EDIT_PREFIX + "*")):
+        st = work.lstat()
+        if st.st_uid != os.getuid():
+            continue
+        problem = discard_problem(work)
+        if problem:
+            out["refused"].append({"dir": str(work), "reason": problem})
+        elif now - st.st_mtime < SWEEP_AGE:
+            out["young"].append(str(work))
+        else:
+            _remove_candidate(work)
+            out["removed"].append(str(work))
+    return out
 
 
 def main() -> None:
@@ -893,13 +936,16 @@ def _main() -> None:
                          "apply it")
     ap.add_argument("--discard", metavar="DIR",
                     help="remove a candidate directory written by --edit")
+    ap.add_argument("--sweep", action="store_true",
+                    help="remove your candidate directories from --edit that are "
+                         f"older than {SWEEP_AGE // 60} minutes; prints what it did as JSON")
     ap.add_argument("--json", action="store_true",
                     help="emit matrix, candidate, installed delta and validation "
                          "as one JSON object; exits non-zero only if the tool broke")
     args = ap.parse_args()
-    actions = [a for a in ("json", "edit", "discard", "install", "diff", "archive",
+    actions = [a for a in ("json", "edit", "discard", "sweep", "install", "diff", "archive",
                            "decommission") if getattr(args, a)]
-    for single in ("json", "edit", "discard"):
+    for single in ("json", "edit", "discard", "sweep"):
         if getattr(args, single) and len(actions) > 1:
             ap.error(f"--{single} does not combine with other actions")
     if (args.decommission or args.archive) and (args.install or args.diff):
@@ -925,6 +971,9 @@ def _main() -> None:
         return
     if args.discard:
         discard(Path(args.discard))
+        return
+    if args.sweep:
+        print(json.dumps(sweep()))
         return
     if args.edit:
         emit_edit(matrix_path, sys.stdin.read() if args.edit == "-" else args.edit)

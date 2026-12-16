@@ -128,7 +128,10 @@ the exact privileged commands that would install them: each file is written
 beside its target and renamed over it, so a failed write never leaves a
 cut-short file, and only root-owned targets without group or other write are
 offered. It also keeps copies of the current files and prints the commands that
-would put them back. It never writes the matrix itself.
+would put them back. It never writes the matrix itself. `--discard DIR`
+removes one candidate; `--sweep`, which the page runs on load, removes your
+candidates older than an hour, left by a tab or session that ended without
+discarding — and leaves, with the reason, any that hold files it did not write.
 
 **Your live matrix belongs at `/etc/samba/smb-matrix.toml`**, next to
 `smb.conf`, owned by root. You create it — copy the example and edit it. No
