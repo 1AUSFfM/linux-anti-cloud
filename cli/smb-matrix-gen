@@ -39,6 +39,15 @@ carry reserved-key lists rather than passing anything through: the matrix stays
 the authority on access control, and the passthrough cannot become a way round
 it. Underscores in key names become spaces, so deadtime and "vfs objects" can
 both be written naturally in TOML.
+
+Every passthrough key is checked against Samba's own parameter list
+(`testparm --show-all-parameters`, decision D15, 2026-12-16): a [globals] key
+must be a global parameter and an extra key a share one, or the matrix does
+not render -- testparm itself only warns about an unknown name and ignores it,
+so a typo used to install as a silent no-op. Keys are compared as Samba
+compares them, case and whitespace ignored and synonyms resolved, so neither
+`directory` (= path) nor `Valid_Users` reaches a reserved key. Parametric
+`module:option` names pass through unchecked.
 """
 
 import argparse
@@ -72,9 +81,11 @@ SMBCONF = Path("/etc/samba/smb.conf")
 # Keys the matrix itself owns. A share's [extra] may not set these, or policy
 # could be rewritten from a passthrough while the matrix still looked like the
 # source of truth.
+# `include` too: it is a share-level parameter in Samba, and an included file
+# could redefine the whole share (found 2026-12-16).
 RESERVED_SHARE = {
     "path", "force user", "hosts allow", "valid users",
-    "read only", "read list", "write list",
+    "read only", "read list", "write list", "include",
 }
 
 # Globals carrying this server's security posture. shares.conf is included as
@@ -86,6 +97,114 @@ RESERVED_GLOBAL = {
     "usershare path", "usershare max shares", "usershare allow guests",
     "usershare owner only", "include",
 }
+
+
+class ToolError(Exception):
+    """The tool cannot do its job -- not a finding about the matrix. Exit non-zero."""
+
+
+def norm(name: str) -> str:
+    """A parameter name as Samba compares it: case and ALL whitespace ignored.
+
+    Tested against testparm 4.25 (2026-12-16): `ValidUsers` and `WRITE  LIST`
+    both take effect. Underscores are not ignored (`read_list` is unknown) --
+    the matrix's underscore-to-space convention is applied before this.
+    """
+    return re.sub(r"\s+", "", name.lower())
+
+
+def parse_parameters(text: str) -> dict[str, dict[str, str]]:
+    """`testparm --show-all-parameters` -> {"local"|"global": {norm(name): canonical}}.
+
+    Lines read `name=TYPE,FLAGS[ (synonym of X)|(inverse synonym of X)]`, under
+    a `[local]` or `[global]` header. A synonym maps to the name it stands for,
+    so `directory` is `path` and `writeable` is `read only`.
+    """
+    sections: dict[str, dict[str, str]] = {}
+    current = None
+    for line in text.splitlines():
+        header = re.fullmatch(r"\[(local|global)\]", line.strip())
+        if header:
+            current = sections.setdefault(header.group(1), {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        name = line.split("=", 1)[0].strip()
+        syn = re.search(r"\((?:inverse )?synonym of ([^)]+)\)", line)
+        current[norm(name)] = syn.group(1).strip() if syn else name
+    if set(sections) != {"local", "global"} or not all(sections.values()):
+        raise ToolError("cannot read Samba's parameter list: testparm "
+                        "--show-all-parameters did not print a [local] and a "
+                        "[global] section")
+    return sections
+
+
+_PARAMETERS = None
+
+
+def samba_parameters() -> dict[str, dict[str, str]]:
+    """Samba's own list of parameter names, read once per run (decision D15)."""
+    global _PARAMETERS
+    if _PARAMETERS is None:
+        try:
+            r = subprocess.run(["testparm", "--show-all-parameters"],
+                               capture_output=True, text=True)
+        except FileNotFoundError as e:
+            raise ToolError(f"cannot read Samba's parameter list: {e}")
+        if r.returncode != 0:
+            raise ToolError(f"testparm --show-all-parameters failed "
+                            f"({r.returncode}): {r.stderr.strip()}")
+        _PARAMETERS = parse_parameters(r.stdout)
+    return _PARAMETERS
+
+
+def lookup(key: str) -> tuple[str, str] | None:
+    """(canonical name, "local"|"global") for a name Samba knows, else None."""
+    params = samba_parameters()
+    for section in ("local", "global"):
+        hit = params[section].get(norm(key))
+        if hit is not None:
+            return hit, section
+    return None
+
+
+def reserved(names: set[str]) -> set[str]:
+    """A reserved list in canonical form. Samba renames parameters across
+    versions and keeps the old name as a synonym (4.25: `smb ports` is a
+    synonym of `server smb transports`), so a list compared by spelling would
+    let the old name through once keys are canonicalised."""
+    return {(lookup(n) or (n, ""))[0] for n in names}
+
+
+def canonical(key: str, section: str, where: str) -> str:
+    """The canonical Samba name of a passthrough key, or a MatrixError.
+
+    `section` is the testparm list the key must be in: "global" for [globals],
+    "local" for a share's extra (decision D15). Parametric `module:option`
+    names are defined by their modules, testparm passes them silently, and so
+    do we. The reserved-key checks run on the result, so a synonym, a change
+    of case or squeezed whitespace cannot reach a key the matrix owns.
+    """
+    if ":" in key:
+        return key
+    hit = lookup(key)
+    kind = "global" if section == "global" else "share"
+    if hit is None:
+        known = samba_parameters()[section]
+        close = difflib.get_close_matches(norm(key), known, n=1)
+        hint = f" -- did you mean {known[close[0]]!r}?" if close else ""
+        raise MatrixError(f"{where} sets {key!r}, which is not a Samba {kind} "
+                          f"parameter{hint}")
+    canon, found = hit
+    if found != section:
+        # Reserved keys are refused with their own reason by the caller.
+        reserved_here = RESERVED_GLOBAL if section == "global" else RESERVED_SHARE
+        if canon in reserved(reserved_here):
+            return canon
+        other = "global" if found == "global" else "share"
+        raise MatrixError(f"{where} sets {key!r}, which is a Samba {other} "
+                          f"parameter, not a {kind} one")
+    return canon
 
 
 def example_matrix() -> Path:
@@ -135,11 +254,21 @@ def _render(matrix: dict, matrix_path: Path) -> str:
     out = [HEADER.format(matrix=matrix_path)]
 
     # [globals] first: these land in [global] because of where the include sits.
+    # Every check compares CANONICAL names: Samba ignores case and whitespace
+    # and honours synonyms, so `Include` or `bindinterfacesonly` would otherwise
+    # pass a check written for the spelled-out name.
+    seen: dict[str, str] = {}
     for k, v in matrix.get("globals", {}).items():
         key = k.replace("_", " ")
-        if key in RESERVED_GLOBAL:
-            raise MatrixError(f"[globals] may not set {key!r} -- it is part of "
+        canon = canonical(key, "global", "[globals]")
+        if canon in reserved(RESERVED_GLOBAL):
+            what = "" if canon == key else f" (Samba reads it as {canon!r})"
+            raise MatrixError(f"[globals] may not set {key!r}{what} -- it is part of "
                               f"this server's posture in {SMBCONF}; change it there")
+        if canon in seen:
+            raise MatrixError(f"[globals] sets {canon!r} twice, as {seen[canon]!r} "
+                              f"and {key!r}")
+        seen[canon] = key
         out.append(f"# from [globals] in the matrix\n   {key} = {fmt(v)}\n")
 
     for name, s in matrix.get("shares", {}).items():
@@ -161,11 +290,18 @@ def _render(matrix: dict, matrix_path: Path) -> str:
         else:
             lines.append("   read only = no")
             lines.append(f"   write list = {' '.join(rw)}")
+        seen = {}
         for k, v in s.get("extra", {}).items():
             key = k.replace("_", " ")
-            if key in RESERVED_SHARE:
-                raise MatrixError(f"share [{name}] extra may not set {key!r} -- "
-                                  f"the matrix owns it")
+            canon = canonical(key, "local", f"share [{name}] extra")
+            if canon in reserved(RESERVED_SHARE):
+                what = "" if canon == key else f" (Samba reads it as {canon!r})"
+                raise MatrixError(f"share [{name}] extra may not set {key!r}{what} "
+                                  f"-- the matrix owns it")
+            if canon in seen:
+                raise MatrixError(f"share [{name}] extra sets {canon!r} twice, as "
+                                  f"{seen[canon]!r} and {key!r}")
+            seen[canon] = key
             lines.append(f"   {key} = {fmt(v)}")
         out.append("\n".join(lines) + "\n")
     return "\n".join(out)
@@ -444,6 +580,13 @@ def emit_json(matrix_path: Path) -> None:
 
 
 def main() -> None:
+    try:
+        _main()
+    except ToolError as e:
+        sys.exit(f"error: {e}")
+
+
+def _main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--install", action="store_true", help="install and reload after validating")
     ap.add_argument("--diff", action="store_true", help="diff candidate against installed file")

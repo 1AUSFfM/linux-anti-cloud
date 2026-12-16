@@ -159,8 +159,13 @@ validation. Its contract, which the front end must rely on and not re-derive:
   decides it may be.
 - **No runtime state.** Service state, clients and bound addresses come from
   their own sources (binding drift: `50-smb-rebind --json`), never this.
-- **`testparm` exits 0 on unknown parameters** (it warns and ignores them), so a
-  misspelled `extra` key passes validation. Known gap, not yet decided.
+- **`testparm` exits 0 on unknown parameters** (it warns and ignores them), so
+  the generator checks every passthrough key against
+  `testparm --show-all-parameters` itself (D15): an unknown or wrong-section
+  key is `render_ok: false` naming it. Keys are canonicalised as Samba does —
+  case and whitespace ignored, synonyms resolved — **before** the reserved-key
+  checks; compare names any other way and `directory` reaches `path`.
+  Unit tests: `pytest test/unit` (needs `testparm`).
 
 Note that smb-zfs *keeps its own state* and syncs Samba to it — the same
 inversion this project rejects. Borrow its seam, not its ownership model.
