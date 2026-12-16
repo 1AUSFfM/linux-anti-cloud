@@ -40,6 +40,17 @@ const _ = cockpit.gettext;
 const GUARD_UNIT = "smb-suspend-guard.service";
 const GUARD_WHO = "smb-suspend-guard";
 
+/* cockpit.d.ts types every proxy property as `unknown` and declares neither
+ * call() nor wait(), though both exist at runtime. Name what this page uses,
+ * the way cockpit's own superuser-dialogs.tsx types its proxy. */
+interface Login1Manager extends cockpit.DBusProxy {
+    BlockInhibited?: string;
+    call(method: string, args: unknown[]): Promise<unknown[]>;
+    wait(callback?: () => void): Promise<void>;
+}
+
+type InhibitorTuple = [string, string, string, string, number, number];
+
 interface Inhibitor {
     what: string;
     who: string;
@@ -49,7 +60,7 @@ interface Inhibitor {
     pid: number;
 }
 
-const SleepCard = ({ blocked, mine }: { blocked: boolean, mine?: Inhibitor }) => {
+const SleepCard = ({ blocked, mine }: { blocked: boolean, mine: Inhibitor | undefined }) => {
     const title = blocked
         ? _("Suspend is blocked — this host will not sleep")
         : _("Suspend is allowed — this host may sleep when idle");
@@ -175,12 +186,13 @@ export const PowerPage = () => {
 
     useEffect(() => {
         const dbus = cockpit.dbus("org.freedesktop.login1", { bus: "system" });
-        const manager = dbus.proxy("org.freedesktop.login1.Manager", "/org/freedesktop/login1");
+        const manager = dbus.proxy("org.freedesktop.login1.Manager",
+                                   "/org/freedesktop/login1") as Login1Manager;
 
         const refreshList = () => {
             manager.call("ListInhibitors", [])
-                    .then((reply: [Array<[string, string, string, string, number, number]>]) => {
-                        const rows = reply[0].map(r => ({
+                    .then(reply => {
+                        const rows = (reply[0] as InhibitorTuple[]).map(r => ({
                             what: r[0], who: r[1], why: r[2], mode: r[3], uid: r[4], pid: r[5],
                         }));
                         setInhibitors(rows);
@@ -191,7 +203,7 @@ export const PowerPage = () => {
         const onChanged = () => {
             /* "sleep" in BlockInhibited is the machine's own answer to "will this
              * host suspend?" -- not our daemon's belief about it. */
-            const bi: string = manager.BlockInhibited || "";
+            const bi = manager.BlockInhibited || "";
             setBlocked(bi.split(":").includes("sleep"));
             refreshList();
         };
