@@ -33,7 +33,7 @@ gen = load()
 
 
 def share(**extra):
-    s = {"path": "/srv/x", "force_user": "fs", "hosts": ["10.0.0.0/24"], "rw": ["alice"], "ro": []}
+    s = {"path": "/tmp", "force_user": "fs", "hosts": ["10.0.0.0/24"], "rw": ["alice"], "ro": []}
     if extra:
         s["extra"] = extra
     return {"shares": {"t": s}}
@@ -137,9 +137,62 @@ def test_two_spellings_of_one_parameter_are_refused():
 
 # --- the shipped and the live matrix still render ------------------------------
 
-def test_example_matrix_renders():
+def test_example_matrix_renders(tmp_path):
+    """The example's /srv paths need not exist here; point them somewhere real."""
     import tomllib
-    render(tomllib.loads(EXAMPLE.read_text()))
+    m = tomllib.loads(EXAMPLE.read_text())
+    for s in m["shares"].values():
+        s["path"] = str(tmp_path)
+    render(m)
+
+
+# --- share paths (D17) ------------------------------------------------------------
+
+def with_path(path):
+    m = share()
+    m["shares"]["t"]["path"] = str(path)
+    return m
+
+
+def test_missing_path_is_refused(tmp_path):
+    with pytest.raises(gen.MatrixError, match=r"share \[t\] path .* does not exist"):
+        render(with_path(tmp_path / "nowhere"))
+
+
+def test_path_below_a_file_is_refused(tmp_path):
+    f = tmp_path / "f"
+    f.write_text("")
+    with pytest.raises(gen.MatrixError, match="does not exist"):
+        render(with_path(f / "sub"))
+
+
+def test_file_path_is_refused(tmp_path):
+    f = tmp_path / "f"
+    f.write_text("")
+    with pytest.raises(gen.MatrixError, match="is not a directory"):
+        render(with_path(f))
+
+
+def test_existing_directory_and_symlink_to_one_render(tmp_path):
+    render(with_path(tmp_path))
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path)
+    render(with_path(link))
+
+
+def test_substituted_path_is_not_judged():
+    render(with_path("/home/%U/nowhere"))
+
+
+def test_unstattable_path_is_not_judged(tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "inner").mkdir()
+    locked.chmod(0)
+    try:
+        render(with_path(locked / "inner"))
+    finally:
+        locked.chmod(0o755)
 
 
 @pytest.mark.skipif(not LIVE.is_file(), reason="no live matrix on this host")
@@ -152,7 +205,7 @@ def test_live_matrix_renders():
 
 def test_json_reports_a_refused_key_as_a_finding(tmp_path):
     m = tmp_path / "m.toml"
-    m.write_text('[shares.t]\npath = "/srv/x"\nforce_user = "fs"\nhosts = ["10.0.0.0/24"]\n'
+    m.write_text('[shares.t]\npath = "/tmp"\nforce_user = "fs"\nhosts = ["10.0.0.0/24"]\n'
                  'rw = ["alice"]\nro = []\n[shares.t.extra]\ndirectory = "/etc"\n')
     r = subprocess.run([sys.executable, str(GEN), "--json", "--matrix", str(m)],
                        capture_output=True, text=True)

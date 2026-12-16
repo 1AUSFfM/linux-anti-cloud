@@ -48,6 +48,9 @@ so a typo used to install as a silent no-op. Keys are compared as Samba
 compares them, case and whitespace ignored and synonyms resolved, so neither
 `directory` (= path) nor `Valid_Users` reaches a reserved key. Parametric
 `module:option` names pass through unchecked.
+
+A share whose path does not exist, or is not a directory, does not render
+either (D17): testparm never checks `path =`.
 """
 
 import argparse
@@ -58,6 +61,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -207,6 +211,29 @@ def canonical(key: str, section: str, where: str) -> str:
     return canon
 
 
+def check_path(name: str, path) -> None:
+    """Refuse a share whose path is not a directory (decision D17).
+
+    testparm never looks at `path =`, so a share pointing at nothing installs
+    cleanly and fails only when a client connects. Checked as the user who
+    runs the generator: a path that user may not stat cannot be judged and is
+    let through, as is one carrying a Samba substitution (`%U`, `%S`, ...),
+    which only resolves per connection.
+    """
+    p = str(path)
+    if "%" in p:
+        return
+    try:
+        st = os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        raise MatrixError(f"share [{name}] path {p} does not exist -- Samba "
+                          f"would serve it and fail at a client's connect") from None
+    except PermissionError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise MatrixError(f"share [{name}] path {p} is not a directory")
+
+
 def example_matrix() -> Path:
     """Where the example is, for the error message -- a hint, never a fallback.
 
@@ -278,6 +305,7 @@ def _render(matrix: dict, matrix_path: Path) -> str:
         valid = list(dict.fromkeys(rw + ro))
         if not valid:
             raise MatrixError(f"share [{name}] grants access to nobody")
+        check_path(name, s["path"])
         lines = [f"[{name}]", f"   path = {s['path']}"]
         lines.append(f"   force user = {s['force_user']}")
         lines.append(f"   hosts allow = {' '.join(s['hosts'])}")

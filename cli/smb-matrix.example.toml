@@ -5,6 +5,9 @@
 # real smb.conf, and installs it only if validation passes. Hand-editing the
 # generated file is the one forbidden move: it is silently lost on the next run.
 #
+# Point each share's path at a directory that exists first: a path that does
+# not exist is refused, since testparm never checks it.
+#
 #   cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml           # render + validate
 #   cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml --diff     # + diff installed
 #   cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml --install  # + install/reload
@@ -16,7 +19,8 @@
 # placed LAST inside [global] -- see the [globals] note below.
 
 # Keys per [shares.NAME]:
-#   path        filesystem path exported under the share name NAME
+#   path        filesystem path exported under the share name NAME; must be
+#               an existing directory (a %U-style substitution is not checked)
 #   force_user  every client operation runs as this Unix user
 #   hosts       CIDRs allowed to connect        -> hosts allow
 #   rw          accounts with write access      -> write list
@@ -25,8 +29,11 @@
 #   [shares.NAME.extra]  raw smb.conf keys passed into that share. Underscores
 #               become spaces, so vfs_objects -> "vfs objects". The keys the
 #               matrix owns (path, force user, hosts allow, valid users,
-#               read only, read/write list) are REFUSED -- the passthrough is an
-#               escape hatch, not a way around the access model.
+#               read only, read/write list, include) are REFUSED, under any
+#               spelling Samba accepts (directory, allow hosts, writeable, ...)
+#               -- the passthrough is an escape hatch, not a way around the
+#               access model. A key Samba does not know is refused too, so a
+#               typo cannot install as a silent no-op.
 
 # [globals] passes raw keys into [global]. That works because smb.conf includes
 # the generated file as the LAST line of [global] -- which also means such a key

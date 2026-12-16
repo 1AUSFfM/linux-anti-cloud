@@ -114,6 +114,9 @@ that passes — is in this repository, with an example matrix at
 cli/smb-matrix-gen --matrix cli/smb-matrix.example.toml --diff
 ```
 
+Edit the example's share paths first: the generator refuses a share whose
+path does not exist, and a passthrough key that Samba does not know.
+
 It takes `--matrix FILE`, falling back to `$SMB_MATRIX` and then
 `/etc/samba/smb-matrix.toml`. `--json` emits the declared matrix, the
 rendered candidate, whether the installed `shares.conf` matches it, and the
