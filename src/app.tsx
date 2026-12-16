@@ -15,6 +15,13 @@
  * No polling. The matrix and the installed shares.conf are watched, and a
  * change to either re-runs the generator -- which is why --json has no
  * --no-validate: a testparm fork per real edit is cheap.
+ *
+ * Editing (B2) keeps the rule: the page never writes a file. Staged cell
+ * changes go to `smb-matrix-gen --edit`, as the logged-in user, which writes a
+ * CANDIDATE matrix and shares.conf and answers with both diffs, the
+ * validation and the exact privileged commands that would apply them. All
+ * staged operations are sent each time, so there is one candidate for the
+ * whole change; a superseded candidate is discarded.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -28,6 +35,7 @@ import {
     DescriptionListTerm,
 } from "@patternfly/react-core/dist/esm/components/DescriptionList/index.js";
 import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection/index.js";
+import { FormSelect, FormSelectOption } from "@patternfly/react-core/dist/esm/components/FormSelect/index.js";
 import { Label } from "@patternfly/react-core/dist/esm/components/Label/index.js";
 import { Page, PageSection } from '@patternfly/react-core/dist/esm/components/Page/index.js';
 import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner/index.js";
@@ -46,6 +54,39 @@ const SCHEMA = 1;
  * logged-in user: a privileged apply (B2) must never resolve the generator
  * through this fallback, or root would run a file the user can write. */
 const GENERATOR = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin" exec smb-matrix-gen --json'];
+/* The write seam, fed on stdin: no operation ever passes through a shell word. */
+const EDITOR = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin" exec smb-matrix-gen --edit -'];
+const discardCandidate = (dir: string) =>
+    cockpit.spawn(["sh", "-c", 'PATH="$PATH:$HOME/.local/bin" exec smb-matrix-gen --discard "$1"', "--", dir],
+                  { err: "message" })
+            .catch((ex: Error) => console.warn("smb-matrix-gen --discard:", ex.message));
+
+type Access = "rw" | "ro" | "none";
+
+interface SetAccess {
+    op: "set-access";
+    share: string;
+    user: string;
+    access: Access;
+}
+
+interface EditPayload {
+    schema: number;
+    matrix: { path: string, base_sha256: string };
+    changed: boolean;
+    candidate: {
+        dir: string,
+        matrix: { path: string, sha256: string, diff: string },
+        shares_conf: { path: string, sha256: string, diff: string } | null,
+    } | null;
+    validation: { render_ok: boolean | null, testparm_ok: boolean | null, message: string };
+    apply: string[][] | null;
+}
+
+/* Staged changes, keyed share NUL device; a cell set back to what the matrix
+ * says is not a change and is dropped. */
+type Staged = Record<string, Access>;
+const cellKey = (share: string, device: string) => share + "\0" + device;
 
 type Value = string | number | boolean | Array<string | number>;
 
@@ -84,6 +125,24 @@ const devicesOf = (shares: Record<string, Share>) => {
                 seen.push(d);
     return seen;
 };
+
+const accessOf = (share: Share, device: string): Access =>
+    share.rw.includes(device) ? "rw" : share.ro.includes(device) ? "ro" : "none";
+
+const AccessSelect = ({ name, device, value, changed, onSet }: {
+    name: string, device: string, value: Access, changed: boolean, onSet: (a: Access) => void,
+}) => (
+    <FormSelect
+        value={value}
+        onChange={(_ev, v) => onSet(v as Access)}
+        aria-label={cockpit.format(_("Access of $0 to $1"), device, name)}
+        className={changed ? "sc-changed" : undefined}
+    >
+        <FormSelectOption value="rw" label={_("read-write")} />
+        <FormSelectOption value="ro" label={_("read-only")} />
+        <FormSelectOption value="none" label={_("none")} />
+    </FormSelect>
+);
 
 const AccessCell = ({ share, device }: { share: Share, device: string }) => {
     if (share.rw.includes(device))
@@ -181,17 +240,38 @@ const StatusCard = ({ p, onRefresh }: { p: Payload, onRefresh: () => void }) => 
     </Card>
 );
 
-const ShareRow = ({ name, share, devices }: { name: string, share: Share, devices: string[] }) => {
+interface EditProps {
+    editing: boolean;
+    staged: Staged;
+    onSet: (share: string, device: string, access: Access) => void;
+}
+
+const ShareRow = ({ name, share, devices, editing, staged, onSet }: {
+    name: string, share: Share, devices: string[],
+} & EditProps) => {
     const extra = Object.entries(share.extra).map(([k, v]) => `${k} = ${fmt(v)}`);
 
     return (
         <Tr>
             <Th isStickyColumn hasRightBorder>{name}</Th>
-            {devices.map(d => (
-                <Td key={d} dataLabel={d}>
-                    <AccessCell share={share} device={d} />
-                </Td>
-            ))}
+            {devices.map(d => {
+                const key = cellKey(name, d);
+                return (
+                    <Td key={d} dataLabel={d}>
+                        {editing
+                            ? (
+                                <AccessSelect
+                                    name={name}
+                                    device={d}
+                                    value={staged[key] ?? accessOf(share, d)}
+                                    changed={key in staged}
+                                    onSet={a => onSet(name, d, a)}
+                                />
+                            )
+                            : <AccessCell share={share} device={d} />}
+                    </Td>
+                );
+            })}
             <Td dataLabel={_("Path")}>
                 <code>{share.path}</code>
             </Td>
@@ -204,7 +284,9 @@ const ShareRow = ({ name, share, devices }: { name: string, share: Share, device
     );
 };
 
-const MatrixCard = ({ p }: { p: Payload }) => {
+const MatrixCard = ({ p, editing, staged, onSet, onEdit }: {
+    p: Payload, onEdit: () => void,
+} & EditProps) => {
     const shares = Object.entries(p.matrix.shares);
     const devices = devicesOf(p.matrix.shares);
 
@@ -224,7 +306,15 @@ const MatrixCard = ({ p }: { p: Payload }) => {
                 </Thead>
                 <Tbody>
                     {shares.map(([name, s]) => (
-                        <ShareRow key={name} name={name} share={s} devices={devices} />
+                        <ShareRow
+                            key={name}
+                            name={name}
+                            share={s}
+                            devices={devices}
+                            editing={editing}
+                            staged={staged}
+                            onSet={onSet}
+                        />
                     ))}
                 </Tbody>
             </Table>
@@ -239,6 +329,71 @@ const MatrixCard = ({ p }: { p: Payload }) => {
                     {_("Each column is a credential a device connects with. Anyone not listed on a share is refused.")}
                 </p>
                 {body}
+                {!editing && shares.length > 0 &&
+                    <Button variant="secondary" className="pf-v6-u-mt-md" onClick={onEdit}>{_("Edit access")}</Button>}
+            </CardBody>
+        </Card>
+    );
+};
+
+/* What the generator made of the staged change: never a file the page wrote. */
+const ProposalCard = ({ edit, busy, error, onDiscard }: {
+    edit: EditPayload | null, busy: boolean, error: string | null, onDiscard: () => void,
+}) => {
+    let body: React.ReactNode = <Spinner size="md" aria-label={_("Asking smb-matrix-gen")} />;
+    if (error) {
+        body = (
+            <Alert isInline variant="danger" title={_("smb-matrix-gen could not prepare the change")}>
+                <Pre text={error} />
+            </Alert>
+        );
+    } else if (busy || !edit) {
+        /* a staged set is being re-asked: never show the diff of the last one */
+    } else if (!edit.changed) {
+        body = <p className="sc-plain">{_("No change: every cell is as the matrix declares it.")}</p>;
+    } else if (edit.candidate) {
+        const v = edit.validation;
+        const c = edit.candidate;
+        let verdict;
+        if (v.render_ok === false)
+            verdict = <Alert isInline variant="danger" title={_("This change would be refused — the matrix would not render")}><Pre text={v.message} /></Alert>;
+        else if (v.testparm_ok === false)
+            verdict = <Alert isInline variant="danger" title={_("testparm rejects what this change renders")}><Pre text={v.message} /></Alert>;
+        else
+            verdict = <Alert isInline variant="success" title={_("The change renders, and testparm accepts it")} />;
+        body = (
+            <Stack hasGutter>
+                <StackItem>{verdict}</StackItem>
+                <StackItem>
+                    <ExpandableSection toggleText={cockpit.format(_("Change to $0"), edit.matrix.path)} isExpanded>
+                        <Pre text={c.matrix.diff} />
+                    </ExpandableSection>
+                </StackItem>
+                {c.shares_conf &&
+                    <StackItem>
+                        <ExpandableSection toggleText={_("What Samba would serve instead")}>
+                            <Pre text={c.shares_conf.diff} />
+                        </ExpandableSection>
+                    </StackItem>}
+                {edit.apply &&
+                    <StackItem>
+                        <p className="sc-plain">{_("Applying it runs exactly these commands as root, matrix first:")}</p>
+                        <Pre text={edit.apply.map(cmd => cmd.join(" ")).join("\n")} />
+                    </StackItem>}
+            </Stack>
+        );
+    }
+
+    return (
+        <Card>
+            <CardTitle>{_("Proposed change")}</CardTitle>
+            <CardBody>
+                <Stack hasGutter>
+                    <StackItem>{body}</StackItem>
+                    <StackItem>
+                        <Button variant="secondary" onClick={onDiscard}>{_("Discard changes")}</Button>
+                    </StackItem>
+                </Stack>
             </CardBody>
         </Card>
     );
@@ -294,6 +449,72 @@ export const Application = () => {
 
     useEffect(refresh, [refresh]);
 
+    /* --- editing ------------------------------------------------------ */
+    const [editing, setEditing] = useState(false);
+    const [staged, setStaged] = useState<Staged>({});
+    const [edit, setEdit] = useState<EditPayload | null>(null);
+    const [editError, setEditError] = useState<string | null>(null);
+    const [editBusy, setEditBusy] = useState(false);
+
+    const onSet = useCallback((share: string, device: string, access: Access) => {
+        setStaged(prev => {
+            const next = { ...prev };
+            const declared = payload ? accessOf(payload.matrix.shares[share], device) : null;
+            if (access === declared)
+                delete next[cellKey(share, device)];
+            else
+                next[cellKey(share, device)] = access;
+            return next;
+        });
+    }, [payload]);
+
+    /* Re-ask the generator whenever the staged set or the matrix changes: the
+     * operations are absolute, so they reapply to a matrix edited meanwhile. */
+    useEffect(() => {
+        const keys = Object.keys(staged);
+        if (keys.length === 0) {
+            setEdit(null);
+            setEditError(null);
+            setEditBusy(false);
+            return;
+        }
+        const ops: SetAccess[] = keys.map(k => {
+            const [share, user] = k.split("\0");
+            return { op: "set-access", share, user, access: staged[k] };
+        });
+        let superseded = false;
+        let made: string | null = null;
+        setEditBusy(true);
+        cockpit.spawn(EDITOR, { err: "message" })
+                .input(JSON.stringify(ops))
+                .then((out: string) => {
+                    const e = JSON.parse(out) as EditPayload;
+                    made = e.candidate?.dir ?? null;
+                    if (superseded) {
+                        if (made)
+                            discardCandidate(made);
+                        return;
+                    }
+                    if (e.schema !== SCHEMA)
+                        throw new Error(cockpit.format(_("smb-matrix-gen speaks schema $0; this page understands $1"),
+                                                       e.schema, SCHEMA));
+                    setEdit(e);
+                    setEditError(null);
+                })
+                .catch((ex: Error) => { if (!superseded) setEditError(ex.message); })
+                .finally(() => { if (!superseded) setEditBusy(false); });
+        return () => {
+            superseded = true;
+            if (made)
+                discardCandidate(made);
+        };
+    }, [staged, payload?.generated_at]);
+
+    const onDiscard = () => {
+        setStaged({});
+        setEditing(false);
+    };
+
     /* Re-check when either file changes. The paths come from the payload, so
      * a matrix given by $SMB_MATRIX is watched where it really is. */
     const matrixPath = payload?.matrix.path;
@@ -332,8 +553,28 @@ export const Application = () => {
                     <StatusCard p={payload} onRefresh={refresh} />
                 </StackItem>
                 <StackItem>
-                    <MatrixCard p={payload} />
+                    <MatrixCard
+                        p={payload}
+                        editing={editing}
+                        staged={staged}
+                        onSet={onSet}
+                        onEdit={() => setEditing(true)}
+                    />
                 </StackItem>
+                {editing &&
+                    <StackItem>
+                        {Object.keys(staged).length > 0
+                            ? <ProposalCard edit={edit} busy={editBusy} error={editError} onDiscard={onDiscard} />
+                            : (
+                                <Card>
+                                    <CardTitle>{_("Proposed change")}</CardTitle>
+                                    <CardBody>
+                                        <p className="sc-plain">{_("Choose an access level in any cell. Nothing is written until the change is applied.")}</p>
+                                        <Button variant="secondary" onClick={onDiscard}>{_("Stop editing")}</Button>
+                                    </CardBody>
+                                </Card>
+                            )}
+                    </StackItem>}
                 <StackItem>
                     <GlobalsCard globals={payload.matrix.globals} />
                 </StackItem>

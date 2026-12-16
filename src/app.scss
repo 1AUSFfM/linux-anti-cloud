@@ -17,3 +17,8 @@
 .sc-plain {
     margin-block-end: var(--pf-t--global--spacer--md);
 }
+
+// a cell whose access differs from what the matrix declares
+.sc-changed {
+    outline: 2px solid var(--pf-t--global--border--color--status--warning--default);
+}
