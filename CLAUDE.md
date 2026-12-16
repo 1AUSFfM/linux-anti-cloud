@@ -12,12 +12,18 @@ Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live,
 and (B5b, `src/power-desktop.ts`) KDE PowerDevil's own inhibition list on the
 session bus, which holds the idle timer and which logind never sees; that half
 is optional and says *unavailable* when it cannot be read.
-**Shares** (`src/app.tsx`) is the read-only matrix view (B1): the device ×
-share grid, declared-vs-installed state and diff, all from one
-`smb-matrix-gen --json` call, re-checked when either file changes. The page
-does not edit yet; the generator's write seam, `--edit`, exists for it (B2). The page finds the generator on the bridge's PATH, falling back to
+**Shares** (`src/app.tsx`) shows the device × share grid and the
+declared-vs-installed state, all from one `smb-matrix-gen --json` call,
+re-checked when either file changes (B1), and edits access cells (B2): staged
+changes go to `smb-matrix-gen --edit -` as the user, and the apply dialog runs
+the three commands it returns through Cockpit's superuser channel — **only
+after `src/apply.ts` has checked their exact shape** (`install -o 0`, the two
+targets the page shows, no setuid or group/other-write mode, then
+`smbcontrol all reload-config`) and the live matrix still hashes as the
+candidate's base. The page never writes a file and root never runs project
+code (D16). The page finds the generator on the bridge's PATH, falling back to
 `~/.local/bin` (linked by `make devel-install`) — **unprivileged calls only**;
-a privileged apply must never resolve through that fallback. The generator
+root runs only `install` and `smbcontrol`, never the generator. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
 archive, decommission, `--json` (the front end's read seam) and `--edit` (the
 write seam, B2: a tomlkit-written candidate matrix and shares.conf plus the
