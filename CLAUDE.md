@@ -8,11 +8,14 @@ A Cockpit module for administering Samba shares from a **declarative
 device-by-share access matrix**. Generated from `cockpit-project/starter-kit`
 (commit `a206d5a`, 2026-08-13).
 
-Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live.
+Status: **Suspend policy** (`src/power.tsx`) is real — it reads logind live,
+and (B5b, `src/power-desktop.ts`) KDE PowerDevil's own inhibition list on the
+session bus, which holds the idle timer and which logind never sees; that half
+is optional and says *unavailable* when it cannot be read.
 **Shares** (`src/app.tsx`) is the read-only matrix view (B1): the device ×
 share grid, declared-vs-installed state and diff, all from one
-`smb-matrix-gen --json` call, re-checked when either file changes. No editing
-yet. The page finds the generator on the bridge's PATH, falling back to
+`smb-matrix-gen --json` call, re-checked when either file changes. The page
+does not edit yet; the generator's write seam, `--edit`, exists for it (B2). The page finds the generator on the bridge's PATH, falling back to
 `~/.local/bin` (linked by `make devel-install`) — **unprivileged calls only**;
 a privileged apply must never resolve through that fallback. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
