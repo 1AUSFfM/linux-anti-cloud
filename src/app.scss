@@ -22,3 +22,12 @@
 .sc-changed {
     outline: 2px solid var(--pf-t--global--border--color--status--warning--default);
 }
+
+// room for "read-write" without truncation
+.sc-access {
+    min-inline-size: 9rem;
+}
+
+.sc-after-table {
+    margin-block-start: var(--pf-t--global--spacer--md);
+}

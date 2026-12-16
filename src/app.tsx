@@ -136,7 +136,7 @@ const AccessSelect = ({ name, device, value, changed, onSet }: {
         value={value}
         onChange={(_ev, v) => onSet(v as Access)}
         aria-label={cockpit.format(_("Access of $0 to $1"), device, name)}
-        className={changed ? "sc-changed" : undefined}
+        className={changed ? "sc-access sc-changed" : "sc-access"}
     >
         <FormSelectOption value="rw" label={_("read-write")} />
         <FormSelectOption value="ro" label={_("read-only")} />
@@ -330,7 +330,7 @@ const MatrixCard = ({ p, editing, staged, onSet, onEdit }: {
                 </p>
                 {body}
                 {!editing && shares.length > 0 &&
-                    <Button variant="secondary" className="pf-v6-u-mt-md" onClick={onEdit}>{_("Edit access")}</Button>}
+                    <Button variant="secondary" className="sc-after-table" onClick={onEdit}>{_("Edit access")}</Button>}
             </CardBody>
         </Card>
     );
