@@ -31,3 +31,14 @@
 .sc-after-table {
     margin-block-start: var(--pf-t--global--spacer--md);
 }
+
+.sc-gap {
+    margin-inline-end: var(--pf-t--global--spacer--sm);
+}
+
+// a command shown for root: wrap long paths rather than widen the dialog
+.sc-cmd {
+    font-family: var(--pf-t--global--font--family--mono);
+    font-size: var(--pf-t--global--font--size--sm);
+    overflow-wrap: anywhere;
+}

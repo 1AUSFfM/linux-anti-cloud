@@ -22,9 +22,16 @@
  * validation and the exact privileged commands that would apply them. All
  * staged operations are sent each time, so there is one candidate for the
  * whole change; a superseded candidate is discarded.
+ *
+ * Applying (D16): root runs ONLY the three commands --edit returned --
+ * install the matrix, install shares.conf, reload smbd -- and only after the
+ * page has checked that they have exactly that shape and name exactly the
+ * files it shows. Right before, the live matrix is hashed again and must
+ * still be the base the candidate was made from. Root never runs project
+ * code; afterwards the candidate is discarded.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
 import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
 import { Card, CardBody, CardTitle } from "@patternfly/react-core/dist/esm/components/Card/index.js";
@@ -37,12 +44,17 @@ import {
 import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection/index.js";
 import { FormSelect, FormSelectOption } from "@patternfly/react-core/dist/esm/components/FormSelect/index.js";
 import { Label } from "@patternfly/react-core/dist/esm/components/Label/index.js";
+import { Modal, ModalBody, ModalFooter, ModalHeader } from "@patternfly/react-core/dist/esm/components/Modal/index.js";
 import { Page, PageSection } from '@patternfly/react-core/dist/esm/components/Page/index.js';
 import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner/index.js";
 import { Stack, StackItem } from "@patternfly/react-core/dist/esm/layouts/Stack/index.js";
 import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 
 import cockpit from 'cockpit';
+import { superuser } from 'superuser';
+
+import { checkApply, showCmd } from './apply';
+import type { EditPayload } from './apply';
 
 const _ = cockpit.gettext;
 
@@ -68,19 +80,6 @@ interface SetAccess {
     share: string;
     user: string;
     access: Access;
-}
-
-interface EditPayload {
-    schema: number;
-    matrix: { path: string, base_sha256: string };
-    changed: boolean;
-    candidate: {
-        dir: string,
-        matrix: { path: string, sha256: string, diff: string },
-        shares_conf: { path: string, sha256: string, diff: string } | null,
-    } | null;
-    validation: { render_ok: boolean | null, testparm_ok: boolean | null, message: string };
-    apply: string[][] | null;
 }
 
 /* Staged changes, keyed share NUL device; a cell set back to what the matrix
@@ -112,6 +111,22 @@ interface Payload {
         diff: string | null,
     };
     validation: { render_ok: boolean, testparm_ok: boolean | null, message: string };
+}
+
+const sha256 = (files: string[]) =>
+    cockpit.spawn(["sha256sum", "--", ...files], { err: "message" })
+            .then((out: string) => out.trim().split("\n")
+                    .map(l => l.split(/\s+/)[0].replace(/^\\/, "")));
+
+type StepState = "waiting" | "running" | "done" | "failed" | "not run";
+
+interface Run {
+    steps: StepState[];
+    /* refused before anything ran */
+    refused: string | null;
+    /* a command failed; the steps before it took effect */
+    error: string | null;
+    finished: boolean;
 }
 
 const fmt = (v: Value) => (Array.isArray(v) ? v.join(" ") : String(v));
@@ -337,9 +352,13 @@ const MatrixCard = ({ p, editing, staged, onSet, onEdit }: {
 };
 
 /* What the generator made of the staged change: never a file the page wrote. */
-const ProposalCard = ({ edit, busy, error, onDiscard }: {
-    edit: EditPayload | null, busy: boolean, error: string | null, onDiscard: () => void,
+const ProposalCard = ({ edit, busy, error, blocked, onApply, onDiscard }: {
+    edit: EditPayload | null, busy: boolean, error: string | null,
+    /* why Apply cannot be offered, or null */
+    blocked: string | null,
+    onApply: () => void, onDiscard: () => void,
 }) => {
+    const applicable = !busy && !error && edit?.changed && edit.apply;
     let body: React.ReactNode = <Spinner size="md" aria-label={_("Asking smb-matrix-gen")} />;
     if (error) {
         body = (
@@ -378,7 +397,7 @@ const ProposalCard = ({ edit, busy, error, onDiscard }: {
                 {edit.apply &&
                     <StackItem>
                         <p className="sc-plain">{_("Applying it runs exactly these commands as root, matrix first:")}</p>
-                        <Pre text={edit.apply.map(cmd => cmd.join(" ")).join("\n")} />
+                        <Pre text={edit.apply.map(showCmd).join("\n")} />
                     </StackItem>}
             </Stack>
         );
@@ -390,12 +409,85 @@ const ProposalCard = ({ edit, busy, error, onDiscard }: {
             <CardBody>
                 <Stack hasGutter>
                     <StackItem>{body}</StackItem>
+                    {applicable && blocked &&
+                        <StackItem>
+                            <Alert isInline variant="info" title={blocked} />
+                        </StackItem>}
                     <StackItem>
+                        {applicable &&
+                            <Button variant="primary" className="sc-gap" isDisabled={!!blocked} onClick={onApply}>
+                                {_("Apply…")}
+                            </Button>}
                         <Button variant="secondary" onClick={onDiscard}>{_("Discard changes")}</Button>
                     </StackItem>
                 </Stack>
             </CardBody>
         </Card>
+    );
+};
+
+const StepLabel = ({ state }: { state: StepState }) => {
+    switch (state) {
+    case "running": return <Spinner size="sm" aria-label={_("running")} />;
+    case "done": return <Label color="green" isCompact>{_("done")}</Label>;
+    case "failed": return <Label color="red" isCompact>{_("failed")}</Label>;
+    case "not run": return <Label isCompact>{_("not run")}</Label>;
+    default: return <Label isCompact variant="outline">{_("waiting")}</Label>;
+    }
+};
+
+const ApplyDialog = ({ edit, run, onApply, onClose }: {
+    edit: EditPayload, run: Run | null, onApply: () => void, onClose: () => void,
+}) => {
+    const cmds = edit.apply ?? [];
+    const running = run !== null && !run.finished;
+    let outcome = null;
+    if (run?.refused)
+        outcome = <Alert isInline variant="warning" title={_("Nothing was run")}>{run.refused}</Alert>;
+    else if (run?.error)
+        outcome = (
+            <Alert isInline variant="danger" title={_("A command failed; the ones after it were not run")}>
+                <Pre text={run.error} />
+                {_("The commands before it took effect. The page now shows what Samba serves against the matrix.")}
+            </Alert>
+        );
+    else if (run?.finished)
+        outcome = <Alert isInline variant="success" title={_("Applied: the matrix is installed and Samba reloaded")} />;
+
+    return (
+        <Modal isOpen variant="medium" onClose={running ? undefined : onClose} aria-labelledby="sc-apply-title">
+            <ModalHeader title={_("Apply the change")} labelId="sc-apply-title" />
+            <ModalBody>
+                <Stack hasGutter>
+                    <StackItem>
+                        {_("These commands run as root, in this order, and nothing else. Right before, the matrix is read again: if it changed since this change was prepared, nothing runs.")}
+                    </StackItem>
+                    <StackItem>
+                        <Table variant="compact" aria-label={_("Commands run as root")}>
+                            <Tbody>
+                                {cmds.map((cmd, i) => (
+                                    <Tr key={i}>
+                                        <Td><code className="sc-cmd">{showCmd(cmd)}</code></Td>
+                                        <Td modifier="fitContent"><StepLabel state={run?.steps[i] ?? "waiting"} /></Td>
+                                    </Tr>
+                                ))}
+                            </Tbody>
+                        </Table>
+                    </StackItem>
+                    {outcome && <StackItem>{outcome}</StackItem>}
+                </Stack>
+            </ModalBody>
+            <ModalFooter>
+                {run === null
+                    ? (
+                        <>
+                            <Button variant="primary" onClick={onApply}>{_("Apply as root")}</Button>
+                            <Button variant="link" onClick={onClose}>{_("Cancel")}</Button>
+                        </>
+                    )
+                    : <Button variant="primary" isDisabled={running} onClick={onClose}>{_("Close")}</Button>}
+            </ModalFooter>
+        </Modal>
     );
 };
 
@@ -450,6 +542,8 @@ export const Application = () => {
     useEffect(refresh, [refresh]);
 
     /* --- editing ------------------------------------------------------ */
+    /* the candidate the apply dialog holds; never discarded under it */
+    const held = useRef<{ dir: string, discarded: boolean } | null>(null);
     const [editing, setEditing] = useState(false);
     const [staged, setStaged] = useState<Staged>({});
     const [edit, setEdit] = useState<EditPayload | null>(null);
@@ -491,7 +585,7 @@ export const Application = () => {
                     const e = JSON.parse(out) as EditPayload;
                     made = e.candidate?.dir ?? null;
                     if (superseded) {
-                        if (made)
+                        if (made && made !== held.current?.dir)
                             discardCandidate(made);
                         return;
                     }
@@ -505,7 +599,9 @@ export const Application = () => {
                 .finally(() => { if (!superseded) setEditBusy(false); });
         return () => {
             superseded = true;
-            if (made)
+            /* the apply dialog's candidate stays: installing the matrix
+             * re-runs this effect while the dialog still needs the files */
+            if (made && made !== held.current?.dir)
                 discardCandidate(made);
         };
     }, [staged, payload?.generated_at]);
@@ -513,6 +609,96 @@ export const Application = () => {
     const onDiscard = () => {
         setStaged({});
         setEditing(false);
+    };
+
+    /* --- applying ----------------------------------------------------- */
+    const [admin, setAdmin] = useState<boolean | null>(superuser.allowed);
+    useEffect(() => {
+        const update = () => setAdmin(superuser.allowed);
+        superuser.addEventListener("changed", update);
+        update();
+        return () => superuser.removeEventListener("changed", update);
+    }, []);
+
+    const [applying, setApplying] = useState<EditPayload | null>(null);
+    const [run, setRun] = useState<Run | null>(null);
+
+    let blocked: string | null = null;
+    if (edit && payload)
+        blocked = checkApply(edit, payload);
+    if (!blocked && admin === false)
+        blocked = _("Applying needs administrative access: turn it on at the top of the page.");
+    if (!blocked && admin === null)
+        blocked = _("Waiting to learn whether administrative access is available…");
+
+    const openApply = () => {
+        if (!edit?.candidate || blocked)
+            return;
+        held.current = { dir: edit.candidate.dir, discarded: false };
+        setRun(null);
+        setApplying(edit);
+    };
+
+    const doApply = async () => {
+        const e = applying;
+        const c = e?.candidate;
+        if (!e || !c || !c.shares_conf || !e.apply || !payload || checkApply(e, payload))
+            return;
+        const cmds = e.apply;
+        const steps: StepState[] = cmds.map(() => "waiting");
+        const show = (patch: Partial<Run>) => setRun({ steps: [...steps], refused: null, error: null, finished: false, ...patch });
+        show({});
+
+        let refused: string | null = null;
+        try {
+            const [live, cm, cs] = await sha256([e.matrix.path, c.matrix.path, c.shares_conf.path]);
+            if (live !== e.matrix.base_sha256)
+                refused = _("The matrix changed since this change was prepared. The page prepares it again against the new matrix; look at the change once more before applying.");
+            else if (cm !== c.matrix.sha256 || cs !== c.shares_conf.sha256)
+                refused = _("The prepared files changed after smb-matrix-gen checked them.");
+        } catch (ex) {
+            refused = cockpit.format(_("The files could not be checked: $0"), (ex as Error).message);
+        }
+        if (refused) {
+            show({ refused, finished: true });
+            return;
+        }
+
+        let error: string | null = null;
+        for (let i = 0; i < cmds.length; i++) {
+            if (error) {
+                steps[i] = "not run";
+                continue;
+            }
+            steps[i] = "running";
+            show({});
+            try {
+                await cockpit.spawn(cmds[i], { superuser: "require", err: "message" });
+                steps[i] = "done";
+            } catch (ex) {
+                steps[i] = "failed";
+                error = cockpit.format("$0: $1", showCmd(cmds[i]), (ex as Error).message);
+            }
+        }
+        show({ error, finished: true });
+        discardCandidate(c.dir);
+        if (held.current)
+            held.current.discarded = true;
+        if (!error) {
+            setStaged({});
+            setEditing(false);
+        }
+        refresh();
+    };
+
+    const closeApply = () => {
+        const h = held.current;
+        held.current = null;
+        /* a candidate nothing ran from, and no longer the page's own */
+        if (h && !h.discarded && h.dir !== edit?.candidate?.dir)
+            discardCandidate(h.dir);
+        setApplying(null);
+        setRun(null);
     };
 
     /* Re-check when either file changes. The paths come from the payload, so
@@ -564,7 +750,16 @@ export const Application = () => {
                 {editing &&
                     <StackItem>
                         {Object.keys(staged).length > 0
-                            ? <ProposalCard edit={edit} busy={editBusy} error={editError} onDiscard={onDiscard} />
+                            ? (
+                                <ProposalCard
+                                    edit={edit}
+                                    busy={editBusy}
+                                    error={editError}
+                                    blocked={blocked}
+                                    onApply={openApply}
+                                    onDiscard={onDiscard}
+                                />
+                            )
                             : (
                                 <Card>
                                     <CardTitle>{_("Proposed change")}</CardTitle>
@@ -587,6 +782,7 @@ export const Application = () => {
     return (
         <Page className='pf-m-no-sidebar'>
             <PageSection>{content}</PageSection>
+            {applying && <ApplyDialog edit={applying} run={run} onApply={doApply} onClose={closeApply} />}
         </Page>
     );
 };
