@@ -16,18 +16,21 @@ is optional and says *unavailable* when it cannot be read.
 declared-vs-installed state, all from one `smb-matrix-gen --json` call,
 re-checked when either file changes (B1), and edits access cells (B2): staged
 changes go to `smb-matrix-gen --edit -` as the user, and the apply dialog runs
-the three commands it returns through Cockpit's superuser channel — **only
-after `src/apply.ts` has checked their exact shape** (`install -o 0`, the two
-targets the page shows, no setuid or group/other-write mode, then
+the five commands it returns through Cockpit's superuser channel — **only
+after `src/apply.ts` has checked their exact shape** (for each of the two
+targets the page shows, `install -o 0` to `.NAME.new` beside it with no setuid
+or group/other-write mode, then `mv -f -T` over it; then
 `smbcontrol all reload-config`) and the live matrix still hashes as the
-candidate's base. The page never writes a file and root never runs project
+candidate's base. The restore commands, same shape from the candidate's
+`previous/` copies, are shown up front and offered after a failure or as an
+undo — never run on their own. The page never writes a file and root never runs project
 code (D16). The page finds the generator on the bridge's PATH, falling back to
 `~/.local/bin` (linked by `make devel-install`) — **unprivileged calls only**;
 root runs only `install` and `smbcontrol`, never the generator. The generator
 (`cli/smb-matrix-gen`) is complete for render, validate, diff, install,
 archive, decommission, `--json` (the front end's read seam) and `--edit` (the
 write seam, B2: a tomlkit-written candidate matrix and shares.conf plus the
-three fixed root commands that would install them — root never runs project
+fixed root commands that would install them and put them back — root never runs project
 code, D16). Removal is **two intents**: uninstalling deletes
 nothing and only reports (`packaging/removal-report.sh`, spliced by the Makefile
 into both the Arch `post_remove` and the RPM `%postun` — edit it there, once,

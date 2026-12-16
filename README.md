@@ -124,8 +124,11 @@ validation result as one object — the seam the module reads, and usable by any
 other front end or script. `--edit` is the write seam: given JSON operations
 (`set-access` so far), it writes a **candidate** matrix — comments and layout
 kept — and the `shares.conf` it implies, validates both, and prints them with
-the exact privileged commands that would install them. It never writes the
-matrix itself.
+the exact privileged commands that would install them: each file is written
+beside its target and renamed over it, so a failed write never leaves a
+cut-short file, and only root-owned targets without group or other write are
+offered. It also keeps copies of the current files and prints the commands that
+would put them back. It never writes the matrix itself.
 
 **Your live matrix belongs at `/etc/samba/smb-matrix.toml`**, next to
 `smb.conf`, owned by root. You create it — copy the example and edit it. No

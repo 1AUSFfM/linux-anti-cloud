@@ -9,17 +9,26 @@ import cockpit from 'cockpit';
 
 const _ = cockpit.gettext;
 
+export interface FileRef {
+    path: string;
+    sha256: string;
+}
+
 export interface EditPayload {
     schema: number;
     matrix: { path: string, base_sha256: string };
     changed: boolean;
     candidate: {
         dir: string,
-        matrix: { path: string, sha256: string, diff: string },
-        shares_conf: { path: string, sha256: string, diff: string } | null,
+        matrix: FileRef & { diff: string },
+        shares_conf: (FileRef & { diff: string }) | null,
     } | null;
     validation: { render_ok: boolean | null, testparm_ok: boolean | null, message: string };
     apply: string[][] | null;
+    /* why the generator offered no commands although the change validates */
+    apply_blocked?: string | null;
+    /* the previous files and the commands that put them back */
+    restore?: { commands: string[][], matrix: FileRef, shares_conf: FileRef } | null;
 }
 
 /* The two files the page shows: the matrix, and the shares.conf it installs. */
@@ -28,34 +37,69 @@ export interface Targets {
     installed: { path: string };
 }
 
-/* The only commands root may run. Checked against the files the page shows,
+/* The only commands root may run, checked against the files the page shows,
  * so a generator that answered anything else -- in development it is a file
- * the user can write -- gets nothing run as root. */
+ * the user can write -- gets nothing run as root.
+ *
+ * Per target, two commands: `install` writes a staged copy beside it, and
+ * `mv -T` renames that over it -- install unlinks before writing, so writing
+ * the live file directly could leave it cut short on a failure. Then one
+ * reload. Root keeps the files root's, and never makes them setuid, setgid,
+ * sticky, or writable by group or others: either would hand what Samba
+ * serves to someone other than root. */
 const ID = /^\d+$/;
-/* Root keeps the files root's (D12), and never makes them setuid, setgid,
- * sticky, or writable by group or others: such a mode would hand the
- * matrix -- what Samba serves -- to someone other than root. */
 const MODE = /^0?[0-7][0145][0145]$/;
+
 const argv = (cmd: unknown, n: number): cmd is string[] =>
     Array.isArray(cmd) && cmd.length === n && cmd.every(a => typeof a === "string");
-const isInstall = (cmd: unknown, src: string, dst: string) =>
-    argv(cmd, 9) && cmd[0] === "install" && cmd[1] === "-o" && cmd[2] === "0" &&
-    cmd[3] === "-g" && ID.test(cmd[4]) && cmd[5] === "-m" && MODE.test(cmd[6]) &&
-    cmd[7] === src && cmd[8] === dst;
 
-export const checkApply = (e: EditPayload, p: Targets): string | null => {
+export const stagedName = (target: string) => {
+    const i = target.lastIndexOf("/");
+    return target.slice(0, i + 1) + "." + target.slice(i + 1) + ".new";
+};
+
+const isReplace = (install: unknown, mv: unknown, src: string, dst: string) => {
+    const staged = stagedName(dst);
+    return argv(install, 9) && install[0] === "install" && install[1] === "-o" && install[2] === "0" &&
+        install[3] === "-g" && ID.test(install[4]) && install[5] === "-m" && MODE.test(install[6]) &&
+        install[7] === src && install[8] === staged &&
+        argv(mv, 5) && mv[0] === "mv" && mv[1] === "-f" && mv[2] === "-T" && mv[3] === staged && mv[4] === dst;
+};
+
+const isReload = (cmd: unknown) =>
+    argv(cmd, 3) && cmd[0] === "smbcontrol" && cmd[1] === "all" && cmd[2] === "reload-config";
+
+/* Five commands putting `srcMatrix` and `srcConf` in place, matrix first. */
+const isFive = (cmds: unknown, srcMatrix: string, srcConf: string, t: Targets) =>
+    Array.isArray(cmds) && cmds.length === 5 &&
+    isReplace(cmds[0], cmds[1], srcMatrix, t.matrix.path) &&
+    isReplace(cmds[2], cmds[3], srcConf, t.installed.path) &&
+    isReload(cmds[4]);
+
+const inside = (dir: string, f: string) => f.startsWith(dir + "/") && !f.slice(dir.length).includes("/../");
+
+export const checkApply = (e: EditPayload, t: Targets): string | null => {
     const c = e.candidate;
     if (!Array.isArray(e.apply) || !c || !c.shares_conf)
-        return _("smb-matrix-gen offered no commands for this change.");
-    const inside = (f: string) => f.startsWith(c.dir + "/") && !f.slice(c.dir.length).includes("/../");
-    const [m, conf, reload] = e.apply;
-    if (e.apply.length !== 3 ||
-        e.matrix.path !== p.matrix.path ||
-        !inside(c.matrix.path) || !inside(c.shares_conf.path) ||
-        !isInstall(m, c.matrix.path, p.matrix.path) ||
-        !isInstall(conf, c.shares_conf.path, p.installed.path) ||
-        !argv(reload, 3) || reload[0] !== "smbcontrol" || reload[1] !== "all" || reload[2] !== "reload-config")
-        return _("The commands smb-matrix-gen offered are not the three this page allows. Nothing can be applied.");
+        return e.apply_blocked || _("smb-matrix-gen offered no commands for this change.");
+    if (e.matrix.path !== t.matrix.path ||
+        !inside(c.dir, c.matrix.path) || !inside(c.dir, c.shares_conf.path) ||
+        !isFive(e.apply, c.matrix.path, c.shares_conf.path, t))
+        return _("The commands smb-matrix-gen offered are not the ones this page allows. Nothing can be applied.");
+    return null;
+};
+
+/* Why the previous files cannot be put back from this candidate, or null. */
+export const checkRestore = (e: EditPayload, t: Targets): string | null => {
+    const c = e.candidate;
+    const r = e.restore;
+    if (!c || !r)
+        return _("smb-matrix-gen kept no copy of the previous files.");
+    const prev = c.dir + "/previous";
+    if (e.matrix.path !== t.matrix.path ||
+        !inside(prev, r.matrix.path) || !inside(prev, r.shares_conf.path) ||
+        !isFive(r.commands, r.matrix.path, r.shares_conf.path, t))
+        return _("The restore commands smb-matrix-gen offered are not the ones this page allows.");
     return null;
 };
 

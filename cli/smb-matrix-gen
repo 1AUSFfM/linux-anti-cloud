@@ -21,7 +21,11 @@ privileged-command disclosure policy applies to tools, not just to humans).
   smb-matrix-gen --edit OPS       write a CANDIDATE matrix (tomlkit, comments
                                   kept) and its shares.conf, validate both, and
                                   print them as JSON with the privileged
-                                  commands that would apply them -- the write seam
+                                  commands that would apply them (each file
+                                  staged beside its target, then renamed
+                                  over it; root-owned targets only) and those
+                                  that would put the previous files back --
+                                  the write seam
   smb-matrix-gen --discard DIR    remove a candidate directory from --edit
 
 Removing the tool and decommissioning the shares are two intents, never one.
@@ -689,15 +693,54 @@ def apply_edits(text: str, ops: list[dict]) -> tuple[str, dict]:
     return new_text, expected
 
 
-def install_cmd(src: Path, target: Path) -> list[str]:
-    """`install` keeping the target's owner and mode (root:root 0644 if new)."""
+# Root installs the files as root, always: a matrix another account owns lets
+# that account rewrite share policy without root, and the next apply would
+# serve it with root's authority. Tests set this to their own uid.
+APPLY_OWNER = 0
+# setuid, setgid, sticky, group write, other write: never on these files
+UNSAFE_MODE = 0o7022
+
+
+def staged_name(target: Path) -> Path:
+    """Where a file is written before it is renamed over `target`."""
+    return target.with_name(f".{target.name}.new")
+
+
+def target_problem(target: Path) -> str | None:
+    """Why the page must not install over `target`, or None."""
     try:
         st = target.stat()
-        uid, gid, mode = st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)
     except FileNotFoundError:
-        uid, gid, mode = 0, 0, 0o644
-    return ["install", "-o", str(uid), "-g", str(gid), "-m", f"{mode:04o}",
-            str(src), str(target)]
+        return None
+    if st.st_uid != APPLY_OWNER:
+        return f"{target} is owned by uid {st.st_uid}, not root; only root-owned files are applied"
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & UNSAFE_MODE:
+        return f"{target} has mode {mode:04o}; setuid, setgid, sticky or group/other write is refused"
+    return None
+
+
+def replace_cmds(src: Path, target: Path) -> list[list[str]]:
+    """Two commands that replace `target` with `src` in one rename.
+
+    `install` unlinks its target before writing it, so a failed write would
+    leave a missing or cut-short file -- and smbd rereads an included
+    shares.conf every three minutes on its own. Writing a staged copy beside
+    the target and renaming it over means a failure never touches the live
+    file. Owner root; group and mode kept from the target (root 0644 if new).
+    """
+    try:
+        st = target.stat()
+        gid, mode = st.st_gid, stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        gid, mode = 0, 0o644
+    staged = staged_name(target)
+    return [["install", "-o", str(APPLY_OWNER), "-g", str(gid), "-m", f"{mode:04o}",
+             str(src), str(staged)],
+            ["mv", "-f", "-T", str(staged), str(target)]]
+
+
+RELOAD = ["smbcontrol", "all", "reload-config"]
 
 
 def emit_edit(matrix_path: Path, raw_ops: str) -> None:
@@ -723,6 +766,8 @@ def emit_edit(matrix_path: Path, raw_ops: str) -> None:
         "candidate": None,
         "validation": {"render_ok": None, "testparm_ok": None, "message": ""},
         "apply": None,
+        "apply_blocked": None,
+        "restore": None,
     }
     if payload["changed"]:
         parent = os.environ.get("XDG_RUNTIME_DIR") or None
@@ -764,14 +809,31 @@ def emit_edit(matrix_path: Path, raw_ops: str) -> None:
                     installed.splitlines(keepends=True), conf.splitlines(keepends=True),
                     fromfile=str(TARGET), tofile="candidate")),
             }
-            if ok:
+            matrix_target = Path(os.path.realpath(matrix_path))
+            problem = target_problem(matrix_target) or target_problem(TARGET)
+            if ok and problem:
+                payload["apply_blocked"] = problem
+            elif ok:
                 # matrix first: it is the truth; if a later step fails, the
                 # page shows drift, which is what it exists to show (D16)
-                payload["apply"] = [
-                    install_cmd(cand_matrix, Path(os.path.realpath(matrix_path))),
-                    install_cmd(cand_conf, TARGET),
-                    ["smbcontrol", "all", "reload-config"],
-                ]
+                payload["apply"] = [*replace_cmds(cand_matrix, matrix_target),
+                                    *replace_cmds(cand_conf, TARGET), RELOAD]
+                # what was there before, to put back after a failure or as
+                # an undo -- offered by the page, never run on its own
+                if TARGET.is_file():
+                    prev = work / "previous"
+                    prev.mkdir()
+                    prev_matrix, prev_conf = prev / "smb-matrix.toml", prev / "shares.conf"
+                    prev_matrix.write_text(original)
+                    prev_conf.write_text(installed)
+                    for f in (prev_matrix, prev_conf):
+                        f.chmod(0o644)
+                    payload["restore"] = {
+                        "commands": [*replace_cmds(prev_matrix, matrix_target),
+                                     *replace_cmds(prev_conf, TARGET), RELOAD],
+                        "matrix": {"path": str(prev_matrix), "sha256": sha256(original.encode())},
+                        "shares_conf": {"path": str(prev_conf), "sha256": sha256(installed.encode())},
+                    }
     json.dump(payload, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
 
@@ -781,9 +843,20 @@ def discard(work: Path) -> None:
     work = Path(os.path.abspath(work))
     if not work.name.startswith(EDIT_PREFIX) or not work.is_dir() or work.is_symlink():
         sys.exit(f"error: {work} is not a candidate directory from --edit")
-    extra = {p.name for p in work.iterdir()} - {"smb-matrix.toml", "shares.conf"}
+    files = {"smb-matrix.toml", "shares.conf"}
+    prev = work / "previous"
+    extra = {p.name for p in work.iterdir()} - files - {"previous"}
+    if prev.exists():
+        if not prev.is_dir() or prev.is_symlink():
+            extra.add("previous")
+        else:
+            extra |= {f"previous/{p.name}" for p in prev.iterdir()} - {f"previous/{f}" for f in files}
     if extra:
         sys.exit(f"error: {work} holds files --edit did not write: {', '.join(sorted(extra))}")
+    if prev.exists():
+        for p in prev.iterdir():
+            p.unlink()
+        prev.rmdir()
     for p in work.iterdir():
         p.unlink()
     work.rmdir()

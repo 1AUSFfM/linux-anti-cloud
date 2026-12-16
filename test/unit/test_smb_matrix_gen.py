@@ -6,6 +6,7 @@ They need `testparm` (Samba) on PATH, as the generator does; they read
 import importlib.machinery
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -249,6 +250,8 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(gen, "TARGET", target)
     monkeypatch.setattr(gen, "SMBCONF", smbconf)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    # these files are the test runner's; on the machine the owner is root
+    monkeypatch.setattr(gen, "APPLY_OWNER", os.getuid())
     import tomllib
     target.write_text(gen.render(tomllib.loads(matrix.read_text()), matrix))
     target.chmod(0o640)
@@ -278,17 +281,86 @@ def test_edit_moves_one_user_and_keeps_every_comment(host, capsys):
     assert out["validation"] == {"render_ok": True, "testparm_ok": True, "message": ""}
 
 
-def test_edit_offers_exactly_the_three_fixed_commands(host, capsys):
+def test_edit_offers_two_staged_renames_then_the_reload(host, capsys):
     out = edit(capsys, host, access("t", "bob", "ro"))
     st = gen.TARGET.stat()
     cand = out["candidate"]
+    me = str(os.getuid())
+    staged_m = str(host.with_name(".smb-matrix.toml.new"))
+    staged_c = str(gen.TARGET.with_name(".shares.conf.new"))
     assert out["apply"] == [
-        ["install", "-o", str(host.stat().st_uid), "-g", str(host.stat().st_gid), "-m", "0644",
-         cand["matrix"]["path"], str(host)],
-        ["install", "-o", str(st.st_uid), "-g", str(st.st_gid), "-m", "0640",
-         cand["shares_conf"]["path"], str(gen.TARGET)],
+        ["install", "-o", me, "-g", str(host.stat().st_gid), "-m", "0644", cand["matrix"]["path"], staged_m],
+        ["mv", "-f", "-T", staged_m, str(host)],
+        ["install", "-o", me, "-g", str(st.st_gid), "-m", "0640", cand["shares_conf"]["path"], staged_c],
+        ["mv", "-f", "-T", staged_c, str(gen.TARGET)],
         ["smbcontrol", "all", "reload-config"],
     ]
+    assert out["apply_blocked"] is None
+
+
+def test_edit_offers_a_restore_of_what_was_there(host, capsys):
+    before_m, before_c = host.read_text(), gen.TARGET.read_text()
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    r = out["restore"]
+    assert Path(r["matrix"]["path"]).read_text() == before_m
+    assert Path(r["shares_conf"]["path"]).read_text() == before_c
+    assert r["matrix"]["sha256"] == gen.sha256(before_m.encode())
+    assert r["shares_conf"]["sha256"] == gen.sha256(before_c.encode())
+    assert [c[0] for c in r["commands"]] == ["install", "mv", "install", "mv", "smbcontrol"]
+    assert r["commands"][0][7] == r["matrix"]["path"] and r["commands"][1][4] == str(host)
+    assert r["commands"][2][7] == r["shares_conf"]["path"] and r["commands"][3][4] == str(gen.TARGET)
+
+
+def test_running_apply_then_restore_returns_the_files_byte_for_byte(host, capsys):
+    """The commands themselves, minus install's chown (not root here) and the reload."""
+    before_m, before_c = host.read_bytes(), gen.TARGET.read_bytes()
+    out = edit(capsys, host, access("t", "bob", "ro"))
+
+    def run(cmds):
+        for c in cmds:
+            if c[0] == "install":
+                shutil.copyfile(c[7], c[8])
+                os.chmod(c[8], int(c[6], 8))
+            elif c[0] == "mv":
+                os.rename(c[3], c[4])
+    run(out["apply"])
+    assert host.read_text() == Path(out["candidate"]["matrix"]["path"]).read_text()
+    assert not host.with_name(".smb-matrix.toml.new").exists()
+    run(out["restore"]["commands"])
+    assert host.read_bytes() == before_m and gen.TARGET.read_bytes() == before_c
+    assert oct(gen.TARGET.stat().st_mode & 0o777) == "0o640"
+
+
+def test_a_target_another_account_owns_gets_no_commands(host, capsys, monkeypatch):
+    monkeypatch.setattr(gen, "APPLY_OWNER", os.getuid() + 1)
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    assert out["validation"]["testparm_ok"] is True
+    assert out["apply"] is None and out["restore"] is None
+    assert "not root" in out["apply_blocked"]
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o646, 0o4644, 0o1644])
+def test_an_unsafe_target_mode_gets_no_commands(host, capsys, mode):
+    gen.TARGET.chmod(mode)
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    assert out["apply"] is None and f"{mode:04o}" in out["apply_blocked"]
+
+
+def test_discard_removes_the_previous_copies_too(host, capsys):
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    work = Path(out["candidate"]["dir"])
+    assert (work / "previous" / "shares.conf").is_file()
+    gen.discard(work)
+    assert not work.exists()
+
+
+def test_discard_refuses_a_stranger_in_previous(host, capsys):
+    out = edit(capsys, host, access("t", "bob", "ro"))
+    work = Path(out["candidate"]["dir"])
+    (work / "previous" / "planted").write_text("x")
+    with pytest.raises(SystemExit, match="previous/planted"):
+        gen.discard(work)
+    assert work.exists()
 
 
 def test_applying_the_candidate_leaves_the_host_in_sync(host, capsys):

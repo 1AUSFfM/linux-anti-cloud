@@ -23,12 +23,15 @@
  * staged operations are sent each time, so there is one candidate for the
  * whole change; a superseded candidate is discarded.
  *
- * Applying (D16): root runs ONLY the three commands --edit returned --
- * install the matrix, install shares.conf, reload smbd -- and only after the
- * page has checked that they have exactly that shape and name exactly the
- * files it shows. Right before, the live matrix is hashed again and must
- * still be the base the candidate was made from. Root never runs project
- * code; afterwards the candidate is discarded.
+ * Applying (D16): root runs ONLY the five commands --edit returned -- per
+ * file, install a staged copy beside it and rename it over it; then reload
+ * smbd -- and only after the page has checked that they have exactly that
+ * shape and name exactly the files it shows. The restore commands, same
+ * shape from the candidate's copies of the previous files, are shown up
+ * front and run only when asked, after a failure or as an undo. Right
+ * before applying, the live matrix is hashed again and must still be the
+ * base the candidate was made from. Root never runs project code. The
+ * candidate, with its copies, is discarded when the dialog closes.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -53,7 +56,7 @@ import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 import cockpit from 'cockpit';
 import { superuser } from 'superuser';
 
-import { checkApply, showCmd } from './apply';
+import { checkApply, checkRestore, showCmd } from './apply';
 import type { EditPayload } from './apply';
 
 const _ = cockpit.gettext;
@@ -128,6 +131,32 @@ interface Run {
     error: string | null;
     finished: boolean;
 }
+
+const newRun = (n: number): Run => ({ steps: Array(n).fill("waiting"), refused: null, error: null, finished: false });
+
+/* Run argv commands as root in order, stopping at the first failure. */
+const runAsRoot = async (cmds: string[][], show: (r: Run) => void): Promise<string | null> => {
+    const steps: StepState[] = cmds.map(() => "waiting");
+    const update = (patch: Partial<Run> = {}) => show({ steps: [...steps], refused: null, error: null, finished: false, ...patch });
+    let error: string | null = null;
+    for (let i = 0; i < cmds.length; i++) {
+        if (error) {
+            steps[i] = "not run";
+            continue;
+        }
+        steps[i] = "running";
+        update();
+        try {
+            await cockpit.spawn(cmds[i], { superuser: "require", err: "message" });
+            steps[i] = "done";
+        } catch (ex) {
+            steps[i] = "failed";
+            error = cockpit.format("$0: $1", showCmd(cmds[i]), (ex as Error).message);
+        }
+    }
+    update({ error, finished: true });
+    return error;
+};
 
 const fmt = (v: Value) => (Array.isArray(v) ? v.join(" ") : String(v));
 
@@ -436,23 +465,64 @@ const StepLabel = ({ state }: { state: StepState }) => {
     }
 };
 
-const ApplyDialog = ({ edit, run, onApply, onClose }: {
-    edit: EditPayload, run: Run | null, onApply: () => void, onClose: () => void,
-}) => {
-    const cmds = edit.apply ?? [];
-    const running = run !== null && !run.finished;
-    let outcome = null;
+const CommandTable = ({ cmds, run, label }: { cmds: string[][], run: Run | null, label: string }) => (
+    <Table variant="compact" aria-label={label}>
+        <Tbody>
+            {cmds.map((cmd, i) => (
+                <Tr key={i}>
+                    <Td><code className="sc-cmd">{showCmd(cmd)}</code></Td>
+                    <Td modifier="fitContent"><StepLabel state={run?.steps[i] ?? "waiting"} /></Td>
+                </Tr>
+            ))}
+        </Tbody>
+    </Table>
+);
+
+const RunOutcome = ({ run, done }: { run: Run | null, done: string }) => {
     if (run?.refused)
-        outcome = <Alert isInline variant="warning" title={_("Nothing was run")}>{run.refused}</Alert>;
-    else if (run?.error)
-        outcome = (
+        return <Alert isInline variant="warning" title={_("Nothing was run")}>{run.refused}</Alert>;
+    if (run?.error) {
+        return (
             <Alert isInline variant="danger" title={_("A command failed; the ones after it were not run")}>
                 <Pre text={run.error} />
-                {_("The commands before it took effect. The page now shows what Samba serves against the matrix.")}
+                {_("The commands before it took effect. No file was left half-written: each is renamed into place whole.")}
             </Alert>
         );
-    else if (run?.finished)
-        outcome = <Alert isInline variant="success" title={_("Applied: the matrix is installed and Samba reloaded")} />;
+    }
+    if (run?.finished)
+        return <Alert isInline variant="success" title={done} />;
+    return null;
+};
+
+const ApplyDialog = ({ edit, run, undo, restoreBlocked, onApply, onRestore, onClose }: {
+    edit: EditPayload, run: Run | null, undo: Run | null,
+    /* why the previous files cannot be put back, or null */
+    restoreBlocked: string | null,
+    onApply: () => void, onRestore: () => void, onClose: () => void,
+}) => {
+    const running = (run !== null && !run.finished) || (undo !== null && !undo.finished);
+    const ran = run?.finished && !run.refused;
+    const canRestore = ran && !restoreBlocked && undo === null;
+
+    let footer;
+    if (run === null) {
+        footer = (
+            <>
+                <Button variant="primary" onClick={onApply}>{_("Apply as root")}</Button>
+                <Button variant="link" onClick={onClose}>{_("Cancel")}</Button>
+            </>
+        );
+    } else {
+        footer = (
+            <>
+                <Button variant="primary" isDisabled={running} onClick={onClose}>{_("Close")}</Button>
+                {canRestore &&
+                    <Button variant={run.error ? "danger" : "secondary"} onClick={onRestore}>
+                        {run.error ? _("Restore the previous files") : _("Undo: restore the previous files")}
+                    </Button>}
+            </>
+        );
+    }
 
     return (
         <Modal isOpen variant="medium" onClose={running ? undefined : onClose} aria-labelledby="sc-apply-title">
@@ -460,33 +530,29 @@ const ApplyDialog = ({ edit, run, onApply, onClose }: {
             <ModalBody>
                 <Stack hasGutter>
                     <StackItem>
-                        {_("These commands run as root, in this order, and nothing else. Right before, the matrix is read again: if it changed since this change was prepared, nothing runs.")}
+                        {_("These commands run as root, in this order, and nothing else. Each file is written beside its target and renamed over it, so a failure never leaves one half-written. Right before, the matrix is read again: if it changed since this change was prepared, nothing runs.")}
                     </StackItem>
                     <StackItem>
-                        <Table variant="compact" aria-label={_("Commands run as root")}>
-                            <Tbody>
-                                {cmds.map((cmd, i) => (
-                                    <Tr key={i}>
-                                        <Td><code className="sc-cmd">{showCmd(cmd)}</code></Td>
-                                        <Td modifier="fitContent"><StepLabel state={run?.steps[i] ?? "waiting"} /></Td>
-                                    </Tr>
-                                ))}
-                            </Tbody>
-                        </Table>
+                        <CommandTable cmds={edit.apply ?? []} run={run} label={_("Commands run as root")} />
                     </StackItem>
-                    {outcome && <StackItem>{outcome}</StackItem>}
+                    <StackItem><RunOutcome run={run} done={_("Applied: the matrix is installed and Samba reloaded")} /></StackItem>
+                    <StackItem>
+                        <Alert isInline isPlain variant="info" title={_("Clients already connected keep the access they had until they reconnect: Samba applies a reload to new connections only.")} />
+                    </StackItem>
+                    <StackItem>
+                        {restoreBlocked
+                            ? <p className="sc-plain">{cockpit.format(_("No undo is available: $0"), restoreBlocked)}</p>
+                            : (
+                                <>
+                                    <p className="sc-plain">{_("If it fails, or to undo it while this dialog is open, these put the previous files back — run only when you ask:")}</p>
+                                    <CommandTable cmds={edit.restore?.commands ?? []} run={undo} label={_("Commands that restore the previous files")} />
+                                </>
+                            )}
+                    </StackItem>
+                    {undo && <StackItem><RunOutcome run={undo} done={_("Restored: the previous files are back and Samba reloaded")} /></StackItem>}
                 </Stack>
             </ModalBody>
-            <ModalFooter>
-                {run === null
-                    ? (
-                        <>
-                            <Button variant="primary" onClick={onApply}>{_("Apply as root")}</Button>
-                            <Button variant="link" onClick={onClose}>{_("Cancel")}</Button>
-                        </>
-                    )
-                    : <Button variant="primary" isDisabled={running} onClick={onClose}>{_("Close")}</Button>}
-            </ModalFooter>
+            <ModalFooter>{footer}</ModalFooter>
         </Modal>
     );
 };
@@ -543,7 +609,7 @@ export const Application = () => {
 
     /* --- editing ------------------------------------------------------ */
     /* the candidate the apply dialog holds; never discarded under it */
-    const held = useRef<{ dir: string, discarded: boolean } | null>(null);
+    const held = useRef<{ dir: string } | null>(null);
     const [editing, setEditing] = useState(false);
     const [staged, setStaged] = useState<Staged>({});
     const [edit, setEdit] = useState<EditPayload | null>(null);
@@ -622,6 +688,7 @@ export const Application = () => {
 
     const [applying, setApplying] = useState<EditPayload | null>(null);
     const [run, setRun] = useState<Run | null>(null);
+    const [undo, setUndo] = useState<Run | null>(null);
 
     let blocked: string | null = null;
     if (edit && payload)
@@ -634,8 +701,9 @@ export const Application = () => {
     const openApply = () => {
         if (!edit?.candidate || blocked)
             return;
-        held.current = { dir: edit.candidate.dir, discarded: false };
+        held.current = { dir: edit.candidate.dir };
         setRun(null);
+        setUndo(null);
         setApplying(edit);
     };
 
@@ -644,10 +712,7 @@ export const Application = () => {
         const c = e?.candidate;
         if (!e || !c || !c.shares_conf || !e.apply || !payload || checkApply(e, payload))
             return;
-        const cmds = e.apply;
-        const steps: StepState[] = cmds.map(() => "waiting");
-        const show = (patch: Partial<Run>) => setRun({ steps: [...steps], refused: null, error: null, finished: false, ...patch });
-        show({});
+        setRun(newRun(e.apply.length));
 
         let refused: string | null = null;
         try {
@@ -660,30 +725,11 @@ export const Application = () => {
             refused = cockpit.format(_("The files could not be checked: $0"), (ex as Error).message);
         }
         if (refused) {
-            show({ refused, finished: true });
+            setRun({ ...newRun(e.apply.length), refused, finished: true });
             return;
         }
 
-        let error: string | null = null;
-        for (let i = 0; i < cmds.length; i++) {
-            if (error) {
-                steps[i] = "not run";
-                continue;
-            }
-            steps[i] = "running";
-            show({});
-            try {
-                await cockpit.spawn(cmds[i], { superuser: "require", err: "message" });
-                steps[i] = "done";
-            } catch (ex) {
-                steps[i] = "failed";
-                error = cockpit.format("$0: $1", showCmd(cmds[i]), (ex as Error).message);
-            }
-        }
-        show({ error, finished: true });
-        discardCandidate(c.dir);
-        if (held.current)
-            held.current.discarded = true;
+        const error = await runAsRoot(e.apply, setRun);
         if (!error) {
             setStaged({});
             setEditing(false);
@@ -691,14 +737,46 @@ export const Application = () => {
         refresh();
     };
 
+    /* Put the previous files back: after a failure, or as an undo. */
+    const doRestore = async () => {
+        const e = applying;
+        const c = e?.candidate;
+        const r = e?.restore;
+        if (!e || !c || !r || !payload || checkRestore(e, payload))
+            return;
+        setUndo(newRun(r.commands.length));
+
+        let refused: string | null = null;
+        try {
+            const [live, pm, pc] = await sha256([e.matrix.path, r.matrix.path, r.shares_conf.path]);
+            if (pm !== r.matrix.sha256 || pc !== r.shares_conf.sha256)
+                refused = _("The copies of the previous files changed after smb-matrix-gen made them.");
+            /* after a clean apply the matrix must still be what was applied;
+             * after a failure it may be either, and restoring is the point */
+            else if (!run?.error && live !== c.matrix.sha256)
+                refused = _("The matrix changed after this apply; restoring would overwrite that change.");
+        } catch (ex) {
+            refused = cockpit.format(_("The files could not be checked: $0"), (ex as Error).message);
+        }
+        if (refused) {
+            setUndo({ ...newRun(r.commands.length), refused, finished: true });
+            return;
+        }
+        await runAsRoot(r.commands, setUndo);
+        refresh();
+    };
+
     const closeApply = () => {
         const h = held.current;
         held.current = null;
-        /* a candidate nothing ran from, and no longer the page's own */
-        if (h && !h.discarded && h.dir !== edit?.candidate?.dir)
+        const ran = run !== null && !run.refused;
+        /* the candidate goes once anything ran from it, or when it is no
+         * longer the page's own; otherwise the page keeps using it */
+        if (h && (ran || h.dir !== edit?.candidate?.dir))
             discardCandidate(h.dir);
         setApplying(null);
         setRun(null);
+        setUndo(null);
     };
 
     /* Re-check when either file changes. The paths come from the payload, so
@@ -782,7 +860,16 @@ export const Application = () => {
     return (
         <Page className='pf-m-no-sidebar'>
             <PageSection>{content}</PageSection>
-            {applying && <ApplyDialog edit={applying} run={run} onApply={doApply} onClose={closeApply} />}
+            {applying &&
+                <ApplyDialog
+                    edit={applying}
+                    run={run}
+                    undo={undo}
+                    restoreBlocked={payload ? checkRestore(applying, payload) : null}
+                    onApply={doApply}
+                    onRestore={doRestore}
+                    onClose={closeApply}
+                />}
         </Page>
     );
 };
